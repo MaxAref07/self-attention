@@ -57,20 +57,20 @@ class TransformerBlock(nn.Module):
     def __init__(self, embed_dim=64, num_heads=4, ff_dim=128, dropout=0.1):
         super().__init__()
         self.attention = MultiHeadAttention(embed_dim, num_heads)
-        self.norm1 = nn.LayerNorm(embed_dim)
-        self.norm2 = nn.LayerNorm(embed_dim)
         self.ff = nn.Sequential(
             nn.Linear(embed_dim, ff_dim),
-            nn.ReLU(),
+            nn.GELU(),
             nn.Linear(ff_dim, embed_dim),
         )
         self.dropout = nn.Dropout(dropout)
+        self.norm1 = nn.LayerNorm(embed_dim)
+        self.norm2 = nn.LayerNorm(embed_dim)
 
     def forward(self, x, allowed_mask=None):
-        attn_output = self.attention(x, mask=allowed_mask)
-        x = self.norm1(x + self.dropout(attn_output))
-        ff_output = self.ff(x)
-        x = self.norm2(x + self.dropout(ff_output))
+        attn_output = self.attention(self.norm1(x), mask=allowed_mask)
+        x = x + self.dropout(attn_output)
+        ff_output = self.ff(self.norm2(x))
+        x = x + self.dropout(ff_output)
         return x
 
 class MiniGPT(nn.Module):
@@ -95,6 +95,8 @@ class MiniGPT(nn.Module):
             for _ in range(num_layers)
         ])
 
+        self.ln_f = nn.LayerNorm(embed_dim)
+
         self.lm_head = nn.Linear(embed_dim, vocab_size)
 
     def forward(self, idx):
@@ -109,6 +111,8 @@ class MiniGPT(nn.Module):
 
         for block in self.blocks:
             x = block(x, allowed_mask=mask)
+
+        x = self.ln_f(x)
 
         logits = self.lm_head(x)
         return logits
@@ -191,9 +195,9 @@ batch_size = 64
 
 model = MiniGPT(vocab_size=vocab_size, max_seq_len=block_size, embed_dim=128, num_heads=4, ff_dim=512, num_layers=4).to(device)
 
-if os.path.exists("weights.pt"):
-    model.load_state_dict(torch.load("weights.pt", map_location=device, weights_only=True))
-    print("Weights loaded")
+if os.path.exists("weights_gpt2.pt"):
+    model.load_state_dict(torch.load("weights_gpt2.pt", map_location=device, weights_only=True))
+    print("Weights for gpt2 loaded")
 else:
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
 
@@ -212,10 +216,10 @@ else:
         if step % 200 == 0:
             print(step, "loss:", loss.item())
 
-    torch.save(model.state_dict(), "weights.pt")
-    torch.save(optimizer.state_dict(), "optimizer.pt")
+    torch.save(model.state_dict(), "weights_gpt2.pt")
+    torch.save(optimizer.state_dict(), "optimizer_gpt2.pt")
 
-prompt = "ROMEO:\n Oh my love"
+prompt = "ROMEO:\n"
 context = torch.tensor([encode(prompt)], dtype=torch.long, device=device)
 
 for temp in [0.3, 0.8, 1.0, 2.0]:
