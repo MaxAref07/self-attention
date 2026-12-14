@@ -195,11 +195,13 @@ batch_size = 64
 
 model = MiniGPT(vocab_size=vocab_size, max_seq_len=block_size, embed_dim=128, num_heads=4, ff_dim=512, num_layers=4).to(device)
 
-if os.path.exists("weights_gpt2.pt"):
-    model.load_state_dict(torch.load("weights_gpt2.pt", map_location=device, weights_only=True))
+if os.path.exists("weights_gpt2_sched.pt"):
+    model.load_state_dict(torch.load("weights_gpt2_sched.pt", map_location=device, weights_only=True))
     print("Weights for gpt2 loaded")
 else:
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
+
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=5000, eta_min=3e-5)
 
     for step in range(5000):
         xb, yb = get_batch(split="train", batch_size=batch_size, block_size=block_size)
@@ -211,13 +213,15 @@ else:
 
         optimizer.zero_grad()
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
+        scheduler.step()
 
         if step % 200 == 0:
             print(step, "loss:", loss.item())
 
-    torch.save(model.state_dict(), "weights_gpt2.pt")
-    torch.save(optimizer.state_dict(), "optimizer_gpt2.pt")
+    torch.save(model.state_dict(), "weights_gpt2_sched.pt")
+    torch.save(optimizer.state_dict(), "optimizer_gpt2_sched.pt")
 
 prompt = "ROMEO:\n"
 context = torch.tensor([encode(prompt)], dtype=torch.long, device=device)
