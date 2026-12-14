@@ -8,5 +8,4 @@ __pycache__/
 .venv/
 
 # Model checkpoints
-weights.pt
-optimizer.pt
+*.pt
