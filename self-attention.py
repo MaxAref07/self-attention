@@ -1,8 +1,8 @@
 import os
-
 import torch
 import torch.nn.functional as F
 from torch import nn
+import pickle
 
 def scaled_dot_product_attention(Q, K, V, mask=None):
     d_k = Q.shape[-1]
@@ -177,26 +177,83 @@ def get_batch(split, batch_size, block_size):
             ys.append(test_data[i + 1: block_size + 1 + i])
         return torch.stack(xs), torch.stack(ys)
 
-encoded = encode("hello")
-print(encoded)
-decoded = decode(encoded)
-print(decoded)
+def get_stats(ids):
+    pairs = {}
+    for pair in zip(ids, ids[1:]):
+        pairs[pair] = pairs.get(pair, 0) + 1
+    return pairs
 
-text_tensor = torch.tensor(encode(text), dtype=torch.long)
+def merge(ids, pair, new_id):
+    new_ids = []
+    i = 0
+    while i < len(ids):
+        if i < len(ids) - 1 and ids[i] == pair[0] and ids[i + 1] == pair[1]:
+            new_ids.append(new_id)
+            i += 2
+        else:
+            new_ids.append(ids[i])
+            i += 1
+    return new_ids
+
+def train_bpe(text, vocab_size):
+    ids = list(text.encode("utf-8"))
+    merges = {}
+    num_merges = vocab_size - 256
+
+    for i in range(num_merges):
+        stats = get_stats(ids)
+        pair = max(stats, key=stats.get)
+        new_pair_id = 256 + i
+        ids = merge(ids, pair, new_pair_id)
+        merges[pair] = new_pair_id
+
+    vocab = {i: bytes([i]) for i in range(256)}
+
+    for (a, b), new_id in merges.items():
+        vocab[new_id] = vocab[a] + vocab[b]
+
+    return merges, vocab
+
+def decode_bpe(ids, vocab):
+    return b"".join(vocab[i] for i in ids).decode("utf-8", errors="replace")
+
+def encode_bpe(text, merges):
+    ids = list(text.encode("utf-8"))
+    while len(ids) >= 2:
+        stats = get_stats(ids)
+        min_pair = min(stats, key=lambda p: merges.get(p, float("inf")))
+        if min_pair not in merges:
+            break
+        ids = merge(ids, min_pair, merges[min_pair])
+    return ids
+
+vocab_size = 512
+bpe_path = "bpe_tokenizer.pkl"
+
+if os.path.exists(bpe_path):
+    with open(bpe_path, "rb") as f:
+        merges, vocab = pickle.load(f)
+    print("BPE tokenizer loaded")
+else:
+    merges, vocab = train_bpe(text[:100_000], vocab_size=vocab_size)
+    with open(bpe_path, "wb") as f:
+        pickle.dump((merges, vocab), f)
+    print("BPE trained and saved! Last 5 tokens:", [vocab[i] for i in range(vocab_size - 5, vocab_size)])
+
+text_tensor = torch.tensor(encode_bpe(text, merges), dtype=torch.long)
 tensor_quantile = int(0.9 * len(text_tensor))
 train_data = text_tensor[:tensor_quantile]
 test_data = text_tensor[tensor_quantile:]
 
 device = "mps"
 
-vocab_size = len(dataset_unique)
 block_size = 128
 batch_size = 64
 
 model = MiniGPT(vocab_size=vocab_size, max_seq_len=block_size, embed_dim=128, num_heads=4, ff_dim=512, num_layers=4).to(device)
 
-if os.path.exists("weights_gpt2_sched.pt"):
-    model.load_state_dict(torch.load("weights_gpt2_sched.pt", map_location=device, weights_only=True))
+if os.path.exists("weights_gpt2_bpe.pt"):
+    model.load_state_dict(torch.load("weights_gpt2_bpe.pt", map_location=device, weights_only=True))
     print("Weights for gpt2 loaded")
 else:
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
@@ -220,13 +277,13 @@ else:
         if step % 200 == 0:
             print(step, "loss:", loss.item())
 
-    torch.save(model.state_dict(), "weights_gpt2_sched.pt")
-    torch.save(optimizer.state_dict(), "optimizer_gpt2_sched.pt")
+    torch.save(model.state_dict(), "weights_gpt2_bpe.pt")
+    torch.save(optimizer.state_dict(), "optimizer_gpt2_bpe.pt")
 
 prompt = "ROMEO:\n"
-context = torch.tensor([encode(prompt)], dtype=torch.long, device=device)
+context = torch.tensor([encode_bpe(prompt, merges)], dtype=torch.long, device=device)
 
 for temp in [0.3, 0.8, 1.0, 2.0]:
     print(f"\n--- temperature = {temp}, top_k = 10 ---")
     out = model.generate(context, max_new_tokens=200, temperature=temp, top_k=10)
-    print(decode(out[0].tolist()))
+    print(decode_bpe(out[0].tolist(), vocab))
