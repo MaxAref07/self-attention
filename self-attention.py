@@ -54,7 +54,7 @@ class MultiHeadAttention(nn.Module):
         return self.out(out)
 
 class TransformerBlock(nn.Module):
-    def __init__(self, embed_dim=64, num_heads=4, ff_dim=128, dropout=0.1):
+    def __init__(self, embed_dim=64, num_heads=4, ff_dim=128, dropout=0.2):
         super().__init__()
         self.attention = MultiHeadAttention(embed_dim, num_heads)
         self.ff = nn.Sequential(
@@ -82,7 +82,7 @@ class MiniGPT(nn.Module):
         num_heads=4,
         ff_dim=128,
         num_layers=2,
-        dropout=0.1,
+        dropout=0.2,
     ):
         super().__init__()
         self.max_seq_len = max_seq_len
@@ -227,6 +227,26 @@ def encode_bpe(text, merges):
         ids = merge(ids, min_pair, merges[min_pair])
     return ids
 
+@torch.no_grad()
+def estimate_loss():
+    model.eval()
+    train_loss_sum = 0.0
+    test_loss_sum = 0.0
+
+    for _ in range(20):
+        xb, yb = get_batch(split="train", batch_size=batch_size, block_size=block_size)
+        xb, yb = xb.to(device), yb.to(device)
+        logits_train = model(xb)
+        train_loss_sum += F.cross_entropy(logits_train.reshape(-1, vocab_size), yb.reshape(-1)).item()
+
+        xb_test, yb_test = get_batch(split="test", batch_size=batch_size, block_size=block_size)
+        xb_test, yb_test = xb_test.to(device), yb_test.to(device)
+        logits_test = model(xb_test)
+        test_loss_sum += F.cross_entropy(logits_test.reshape(-1, vocab_size), yb_test.reshape(-1)).item()
+
+    model.train()
+    return train_loss_sum / 20, test_loss_sum / 20
+
 vocab_size = 512
 bpe_path = "bpe_tokenizer.pkl"
 
@@ -247,13 +267,13 @@ test_data = text_tensor[tensor_quantile:]
 
 device = "mps"
 
-block_size = 128
+block_size = 256
 batch_size = 64
 
-model = MiniGPT(vocab_size=vocab_size, max_seq_len=block_size, embed_dim=128, num_heads=4, ff_dim=512, num_layers=4).to(device)
+model = MiniGPT(vocab_size=vocab_size, max_seq_len=block_size, embed_dim=256, num_heads=8, ff_dim=1024, num_layers=6).to(device)
 
-if os.path.exists("weights_gpt2_bpe.pt"):
-    model.load_state_dict(torch.load("weights_gpt2_bpe.pt", map_location=device, weights_only=True))
+if os.path.exists("weights_gpt2_bpe_big.pt"):
+    model.load_state_dict(torch.load("weights_gpt2_bpe_big.pt", map_location=device, weights_only=True))
     print("Weights for gpt2 loaded")
 else:
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
@@ -275,10 +295,11 @@ else:
         scheduler.step()
 
         if step % 200 == 0:
-            print(step, "loss:", loss.item())
+            train_loss, val_loss = estimate_loss()
+            print(f"step {step} | train loss: {train_loss:.4f} | val loss: {val_loss:.4f}")
 
-    torch.save(model.state_dict(), "weights_gpt2_bpe.pt")
-    torch.save(optimizer.state_dict(), "optimizer_gpt2_bpe.pt")
+    torch.save(model.state_dict(), "weights_gpt2_bpe_big.pt")
+    torch.save(optimizer.state_dict(), "optimizer_gpt2_bpe_big.pt")
 
 prompt = "ROMEO:\n"
 context = torch.tensor([encode_bpe(prompt, merges)], dtype=torch.long, device=device)
