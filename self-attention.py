@@ -18,14 +18,6 @@ def scaled_dot_product_attention(Q, K, V, mask=None):
 def causal_mask(seq_len):
     return torch.tril(torch.ones(seq_len, seq_len)).bool()
 
-Q = torch.randn(1, 4, 8)
-K = torch.randn(1, 4, 8)
-V = torch.randn(1, 4, 8)
-mask = causal_mask(seq_len=4)
-
-output, weights = scaled_dot_product_attention(Q, K, V, mask=mask)
-print(weights[0])
-
 class MultiHeadAttention(nn.Module):
     def __init__(self, embed_dim, num_heads):
         super().__init__()
@@ -137,45 +129,11 @@ class MiniGPT(nn.Module):
             idx = torch.cat([idx, next_token], dim=1)
         return idx
 
-with open("input.txt", "r", encoding="utf-8") as f:
-    text = f.read()
-
-dataset_unique = sorted(set(text))
-strtoint = {}
-inttostr = {}
-for i, char in enumerate(dataset_unique):
-    strtoint[char] = i
-    inttostr[i] = char
-
-def encode(inputStr):
-    result = []
-    for inputChar in inputStr:
-        result.append(strtoint[inputChar])
-
-    return result
-
-def decode(ids):
-    result = []
-    for ind in ids:
-        result.append(inttostr[ind])
-
-    return "".join(result)
-
-def get_batch(split, batch_size, block_size):
-    xs = []
-    ys = []
-    if split == "train":
-        indices = torch.randint(len(train_data) - block_size, (batch_size,))
-        for i in indices:
-            xs.append(train_data[i : block_size + i])
-            ys.append(train_data[i + 1 : block_size + i + 1])
-        return torch.stack(xs), torch.stack(ys)
-    else:
-        indices = torch.randint(len(test_data) - block_size, (batch_size,))
-        for i in indices:
-            xs.append(test_data[i: block_size + i])
-            ys.append(test_data[i + 1: block_size + 1 + i])
-        return torch.stack(xs), torch.stack(ys)
+def get_batch(data, batch_size, block_size):
+    indices = torch.randint(len(data) - block_size, (batch_size,))
+    xs = [data[i : i + block_size] for i in indices]
+    ys = [data[i + 1 : i + block_size + 1] for i in indices]
+    return torch.stack(xs), torch.stack(ys)
 
 def get_stats(ids):
     pairs = {}
@@ -217,6 +175,26 @@ def train_bpe(text, vocab_size):
 def decode_bpe(ids, vocab):
     return b"".join(vocab[i] for i in ids).decode("utf-8", errors="replace")
 
+@torch.no_grad()
+def estimate_loss():
+    model.eval()
+    train_loss_sum = 0.0
+    test_loss_sum = 0.0
+
+    for _ in range(20):
+        xb, yb = get_batch(data=train_data, batch_size=batch_size, block_size=block_size)
+        xb, yb = xb.to(device), yb.to(device)
+        logits_train = model(xb)
+        train_loss_sum += F.cross_entropy(logits_train.reshape(-1, vocab_size), yb.reshape(-1)).item()
+
+        xb_test, yb_test = get_batch(data=test_data, batch_size=batch_size, block_size=block_size)
+        xb_test, yb_test = xb_test.to(device), yb_test.to(device)
+        logits_test = model(xb_test)
+        test_loss_sum += F.cross_entropy(logits_test.reshape(-1, vocab_size), yb_test.reshape(-1)).item()
+
+    model.train()
+    return train_loss_sum / 20, test_loss_sum / 20
+
 def encode_bpe(text, merges):
     ids = list(text.encode("utf-8"))
     while len(ids) >= 2:
@@ -227,26 +205,6 @@ def encode_bpe(text, merges):
         ids = merge(ids, min_pair, merges[min_pair])
     return ids
 
-@torch.no_grad()
-def estimate_loss():
-    model.eval()
-    train_loss_sum = 0.0
-    test_loss_sum = 0.0
-
-    for _ in range(20):
-        xb, yb = get_batch(split="train", batch_size=batch_size, block_size=block_size)
-        xb, yb = xb.to(device), yb.to(device)
-        logits_train = model(xb)
-        train_loss_sum += F.cross_entropy(logits_train.reshape(-1, vocab_size), yb.reshape(-1)).item()
-
-        xb_test, yb_test = get_batch(split="test", batch_size=batch_size, block_size=block_size)
-        xb_test, yb_test = xb_test.to(device), yb_test.to(device)
-        logits_test = model(xb_test)
-        test_loss_sum += F.cross_entropy(logits_test.reshape(-1, vocab_size), yb_test.reshape(-1)).item()
-
-    model.train()
-    return train_loss_sum / 20, test_loss_sum / 20
-
 vocab_size = 512
 bpe_path = "bpe_tokenizer.pkl"
 
@@ -255,15 +213,13 @@ if os.path.exists(bpe_path):
         merges, vocab = pickle.load(f)
     print("BPE tokenizer loaded")
 else:
+    with open("input.txt", "r", encoding="utf-8") as f:
+        text = f.read()
+
     merges, vocab = train_bpe(text[:100_000], vocab_size=vocab_size)
     with open(bpe_path, "wb") as f:
         pickle.dump((merges, vocab), f)
     print("BPE trained and saved! Last 5 tokens:", [vocab[i] for i in range(vocab_size - 5, vocab_size)])
-
-text_tensor = torch.tensor(encode_bpe(text, merges), dtype=torch.long)
-tensor_quantile = int(0.9 * len(text_tensor))
-train_data = text_tensor[:tensor_quantile]
-test_data = text_tensor[tensor_quantile:]
 
 device = "mps"
 
@@ -276,12 +232,22 @@ if os.path.exists("weights_gpt2_bpe_big.pt"):
     model.load_state_dict(torch.load("weights_gpt2_bpe_big.pt", map_location=device, weights_only=True))
     print("Weights for gpt2 loaded")
 else:
+    with open("input.txt", "r", encoding="utf-8") as f:
+        text = f.read()
+
+    text_tensor = torch.tensor(encode_bpe(text, merges), dtype=torch.long)
+    tensor_quantile = int(0.9 * len(text_tensor))
+    train_data = text_tensor[:tensor_quantile]
+    test_data = text_tensor[tensor_quantile:]
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
 
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=5000, eta_min=3e-5)
 
+    best_val_loss = float("inf")
+
     for step in range(5000):
-        xb, yb = get_batch(split="train", batch_size=batch_size, block_size=block_size)
+        xb, yb = get_batch(data=train_data, batch_size=batch_size, block_size=block_size)
         xb, yb = xb.to(device), yb.to(device)
 
         logits = model(xb)
@@ -297,9 +263,10 @@ else:
         if step % 200 == 0:
             train_loss, val_loss = estimate_loss()
             print(f"step {step} | train loss: {train_loss:.4f} | val loss: {val_loss:.4f}")
-
-    torch.save(model.state_dict(), "weights_gpt2_bpe_big.pt")
-    torch.save(optimizer.state_dict(), "optimizer_gpt2_bpe_big.pt")
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                torch.save(model.state_dict(), "weights_gpt2_bpe_big.pt")
+                torch.save(optimizer.state_dict(), "optimizer_gpt2_bpe_big.pt")
 
 prompt = "ROMEO:\n"
 context = torch.tensor([encode_bpe(prompt, merges)], dtype=torch.long, device=device)
