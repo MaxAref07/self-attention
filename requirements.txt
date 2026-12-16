@@ -1,1 +1,4 @@
 torch
+numpy
+datasets
+tokenizers<1.0
