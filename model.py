@@ -1,0 +1,122 @@
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+
+def scaled_dot_product_attention(Q, K, V, mask=None):
+    d_k = Q.shape[-1]
+    scores = Q @ K.transpose(-2, -1) / (d_k ** 0.5)
+
+    if mask is not None:
+        scores = scores.masked_fill(mask == 0, float("-inf"))
+
+    weights = F.softmax(scores, dim=-1)
+    output = weights @ V
+    return output, weights
+
+
+def causal_mask(seq_len, device=None):
+    return torch.tril(torch.ones(seq_len, seq_len, device=device, dtype=torch.bool))
+
+
+class MultiHeadAttention(nn.Module):
+    def __init__(self, embed_dim, num_heads):
+        super().__init__()
+        assert embed_dim % num_heads == 0, "embed_dim must be divisible by num_heads"
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+
+        self.q = nn.Linear(embed_dim, embed_dim)
+        self.k = nn.Linear(embed_dim, embed_dim)
+        self.v = nn.Linear(embed_dim, embed_dim)
+        self.out = nn.Linear(embed_dim, embed_dim)
+
+    def forward(self, x, mask=None):
+        B, T, C = x.shape
+        x_q = self.q(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        x_k = self.k(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        x_v = self.v(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+
+        out, _ = scaled_dot_product_attention(x_q, x_k, x_v, mask=mask)
+        out = out.transpose(1, 2).contiguous().view(B, T, C)
+        return self.out(out)
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, embed_dim=64, num_heads=4, ff_dim=128, dropout=0.2):
+        super().__init__()
+        self.attention = MultiHeadAttention(embed_dim, num_heads)
+        self.ff = nn.Sequential(
+            nn.Linear(embed_dim, ff_dim),
+            nn.GELU(),
+            nn.Linear(ff_dim, embed_dim),
+        )
+        self.dropout = nn.Dropout(dropout)
+        self.norm1 = nn.LayerNorm(embed_dim)
+        self.norm2 = nn.LayerNorm(embed_dim)
+
+    def forward(self, x, allowed_mask=None):
+        attn_output = self.attention(self.norm1(x), mask=allowed_mask)
+        x = x + self.dropout(attn_output)
+        ff_output = self.ff(self.norm2(x))
+        x = x + self.dropout(ff_output)
+        return x
+
+
+class MiniGPT(nn.Module):
+    def __init__(
+        self,
+        vocab_size,
+        max_seq_len=64,
+        embed_dim=64,
+        num_heads=4,
+        ff_dim=128,
+        num_layers=2,
+        dropout=0.2,
+    ):
+        super().__init__()
+        self.max_seq_len = max_seq_len
+
+        self.token_emb = nn.Embedding(vocab_size, embed_dim)
+        self.pos_emb = nn.Embedding(max_seq_len, embed_dim)
+
+        self.blocks = nn.ModuleList([
+            TransformerBlock(embed_dim, num_heads, ff_dim, dropout)
+            for _ in range(num_layers)
+        ])
+
+        self.ln_f = nn.LayerNorm(embed_dim)
+        self.lm_head = nn.Linear(embed_dim, vocab_size)
+
+    def forward(self, idx):
+        B, T = idx.shape
+        device = idx.device
+
+        positions = torch.arange(T, device=device)
+        x = self.token_emb(idx) + self.pos_emb(positions)
+        mask = causal_mask(T, device=device)
+
+        for block in self.blocks:
+            x = block(x, allowed_mask=mask)
+
+        x = self.ln_f(x)
+        logits = self.lm_head(x)
+        return logits
+
+    @torch.no_grad()
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+        self.eval()
+        for _ in range(max_new_tokens):
+            idx_cond = idx[:, -self.max_seq_len:]
+            logits = self(idx_cond)
+            last_logits = logits[:, -1, :] / temperature
+
+            if top_k is not None:
+                v, _ = torch.topk(last_logits, k=min(top_k, last_logits.size(-1)))
+                last_logits[last_logits < v[:, [-1]]] = -float("inf")
+
+            probs = F.softmax(last_logits, dim=-1)
+            next_token = torch.multinomial(probs, num_samples=1)
+            idx = torch.cat([idx, next_token], dim=1)
+        return idx
