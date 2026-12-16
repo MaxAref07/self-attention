@@ -2,7 +2,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-
 def scaled_dot_product_attention(Q, K, V, mask=None):
     d_k = Q.shape[-1]
     scores = Q @ K.transpose(-2, -1) / (d_k ** 0.5)
@@ -14,10 +13,8 @@ def scaled_dot_product_attention(Q, K, V, mask=None):
     output = weights @ V
     return output, weights
 
-
 def causal_mask(seq_len, device=None):
     return torch.tril(torch.ones(seq_len, seq_len, device=device, dtype=torch.bool))
-
 
 class MultiHeadAttention(nn.Module):
     def __init__(self, embed_dim, num_heads):
@@ -42,7 +39,6 @@ class MultiHeadAttention(nn.Module):
         out = out.transpose(1, 2).contiguous().view(B, T, C)
         return self.out(out)
 
-
 class TransformerBlock(nn.Module):
     def __init__(self, embed_dim=64, num_heads=4, ff_dim=128, dropout=0.2):
         super().__init__()
@@ -62,7 +58,6 @@ class TransformerBlock(nn.Module):
         ff_output = self.ff(self.norm2(x))
         x = x + self.dropout(ff_output)
         return x
-
 
 class MiniGPT(nn.Module):
     def __init__(
@@ -105,7 +100,7 @@ class MiniGPT(nn.Module):
         return logits
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, eos_token_id=None):
         self.eval()
         for _ in range(max_new_tokens):
             idx_cond = idx[:, -self.max_seq_len:]
@@ -118,5 +113,7 @@ class MiniGPT(nn.Module):
 
             probs = F.softmax(last_logits, dim=-1)
             next_token = torch.multinomial(probs, num_samples=1)
+            if eos_token_id is not None and next_token.item() == eos_token_id:
+                break
             idx = torch.cat([idx, next_token], dim=1)
         return idx
