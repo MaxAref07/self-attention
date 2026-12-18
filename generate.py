@@ -1,9 +1,8 @@
 import argparse
 import torch
 
-from bpe_scratch import decode_bpe, encode_bpe, load_bpe
+from tokenizer import FastTokenizer
 from model import MiniGPT
-
 
 def get_device(requested=None):
     if requested:
@@ -13,7 +12,6 @@ def get_device(requested=None):
     if torch.backends.mps.is_available():
         return "mps"
     return "cpu"
-
 
 def load_model(checkpoint_path, vocab_size, device):
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
@@ -37,37 +35,38 @@ def load_model(checkpoint_path, vocab_size, device):
     model.eval()
     return model
 
-
 def parse_args():
     parser = argparse.ArgumentParser(description="Generate text from a trained MiniGPT checkpoint.")
-    parser.add_argument("--prompt", type=str, default="ROMEO:\n")
+    parser.add_argument("--prompt", type=str, default="Once upon a time")
     parser.add_argument("--checkpoint", type=str, default="checkpoints/best_model.pt")
-    parser.add_argument("--tokenizer", type=str, default="checkpoints/bpe_tokenizer.pkl")
+    parser.add_argument("--tokenizer", type=str, default="checkpoints/fast_bpe_4096.json")
     parser.add_argument("--max-new-tokens", type=int, default=200)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--top-k", type=int, default=10)
     parser.add_argument("--device", type=str, default=None)
     return parser.parse_args()
 
-
 def main():
     args = parse_args()
     device = get_device(args.device)
 
-    merges, vocab = load_bpe(args.tokenizer)
-    model = load_model(args.checkpoint, vocab_size=len(vocab), device=device)
+    tok = FastTokenizer.load(args.tokenizer)
+    model = load_model(args.checkpoint, vocab_size=tok.vocab_size, device=device)
 
-    prompt_ids = encode_bpe(args.prompt, merges)
+    prompt_ids = tok.encode(args.prompt)
     context = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+
+    eos_ids = tok.encode("<|endoftext|>")
+    eos_token_id = eos_ids[0] if len(eos_ids) == 1 else None
 
     out = model.generate(
         context,
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
         top_k=args.top_k,
+        eos_token_id=eos_token_id,
     )
-    print(decode_bpe(out[0].tolist(), vocab))
-
+    print(tok.decode(out[0].tolist()))
 
 if __name__ == "__main__":
     main()
