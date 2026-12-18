@@ -1,0 +1,103 @@
+# Experiment Log & Engineering Notes
+
+Running log of training runs, benchmarks, sanity checks, and debugging cases for `self-attention` (MiniGPT -> Llama).
+
+---
+
+## Stage 1 — TinyStories & Fast Tokenizer Baseline
+
+### Tokenizer Benchmark (50k chars of TinyStories val)
+| Tokenizer | Vocab Size | Compression | Time | Speedup |
+|---|---:|---:|---:|---:|
+| `ScratchBPETokenizer` | 512 | 2.50 chars/tok | 0.9430s | 1x |
+| `FastTokenizer` (HF `tokenizers`) | 4096 | 3.95 chars/tok | 0.0097s | ~97x |
+
+### Official GPT-2 Baseline (`main` @ `50af7ff`)
+- **Dataset:** TinyStories 100k train (23,040,586 tokens) / 5k val (1,053,311 tokens), `FastTokenizer` (`vocab=4096`), `uint16` `.bin` + `np.memmap`.
+- **Model:** `MiniGPT` — 6 layers, 8 heads, `embed_dim=256`, `ff_dim=1024`, `block_size=256`, `dropout=0.2`, untied `token_emb` / `lm_head` (`bias=True`).
+- **Parameters:** `6,905,856`
+- **Training:** 5000 steps, `batch_size=64` (16,384 tok/step, ~81.9M tokens total), `AdamW`, `CosineAnnealingLR` (`lr=3e-4 -> 3e-5`), `max_grad_norm=1.0`, `seed=42`, Apple MPS.
+- **Checkpoints:** `checkpoints/best_model.pt`, `checkpoints/metrics.csv`.
+- **Key checkpoints:**
+  - Step 0: `train_loss=8.2507`, `val_loss=8.2566`, `val_ppl=3853.12`
+  - Step 200: `train_loss=4.1822`, `val_loss=4.1794`, `val_ppl=65.33`, `67,836 tok/s`
+  - Step 400: `train_loss=3.6900`, `val_loss=3.7180`, `val_ppl=41.18`, `67,400 tok/s`
+  - Step 1000: `train_loss=3.1183`, `val_loss=3.1348`, `val_ppl=22.98`, `66,346 tok/s`
+  - Step 2000: `train_loss=2.7242`, `val_loss=2.7479`, `val_ppl=15.61`, `67,480 tok/s`
+  - Step 3000: `train_loss=2.5513`, `val_loss=2.5810`, `val_ppl=13.21`, `66,301 tok/s`
+  - Step 4000: `train_loss=2.4667`, `val_loss=2.5072`, `val_ppl=12.27`, `67,010 tok/s`
+  - Step 4999 (best): `train_loss=2.4466`, **`val_loss=2.4764`**, **`val_ppl=11.90`**, `~67,000 tok/s`
+
+---
+
+## Stage 2 — Modern LLM Training Engineering
+
+### 2.1 Weight Tying (`token_emb` <-> `lm_head`)
+- **Change (`model.py`):** `lm_head = nn.Linear(embed_dim, vocab_size, bias=False)`, tied `self.token_emb.weight = self.lm_head.weight`, initialized `token_emb.weight` and `pos_emb.weight` with `N(0, 0.02)`.
+- **Parameters:** `5,853,184` (`-1,052,672` / **-15.2%** vs baseline).
+- **Sanity check:** `token_emb.weight is lm_head.weight == True`, `grad` shared, `lm_head.bias is None`, `weight std = 0.02`, initial loss `8.4248` (theoretical `ln(4096) = 8.3178`).
+
+#### 400-Step Comparison vs Baseline
+| Step | Baseline (6.91M) `val_loss` | WT (no `pos_emb` init) | WT + `pos_emb` init (5.85M) | Delta vs Baseline |
+|---:|---:|---:|---:|---:|
+| 0 | 8.2566 (`ppl 3853.12`) | 8.2054 (`ppl 3660.49`) | **8.0200** (`ppl 3041.24`) | -0.2366 |
+| 200 | 4.1794 (`ppl 65.33`) | 6.0057 (`ppl 405.74`) | **4.1544** (`ppl 63.72`) | **-0.0250** (`-1.61 ppl`) |
+| 400 | 3.7180 (`ppl 41.18`) | 6.0033 (`ppl 404.75`) | **3.6434** (`ppl 38.22`) | **-0.0746** (`-2.96 ppl`) |
+
+- **Notes on run setup:** Second WT run used `--max-steps 401 --min-lr 3e-4` so LR stayed flat at `3e-4`, matching the first 400 steps of the 5000-step baseline (where cosine decay is still at `~2.96e-4`). Throughput: `~66,100 tok/s`.
+
+#### Debugging Case: Embedding Init Mismatch (Unigram Plateau at `6.00`)
+- **Symptom:** After enabling weight tying and initializing `token_emb.weight` with `N(0, 0.02)`, `val_loss` dropped to `6.0057` at step 200 and completely flatlined at `6.0033` at step 400 (vs `4.18 -> 3.72` baseline).
+- **Root cause:** `x = self.token_emb(idx) + self.pos_emb(positions)`. While `token_emb` was re-initialized to `std = 0.02`, `pos_emb` remained at PyTorch's default `nn.Embedding` init of `std = 1.0`. That made `pos_emb` **50x larger in amplitude** (`2,500x` larger in variance: `1.0` vs `0.0004`), so **99.96%** of the input signal variance was positional noise and only **0.04%** was the actual token. The model could not read the words and got stuck predicting unigram token frequencies (`~6.0` nats).
+- **Fix:** Added `nn.init.normal_(self.pos_emb.weight, mean=0, std=0.02)` so both embeddings start at the same scale (matching GPT-2).
+- **Result:** Plateau vanished immediately; `val_loss` at step 400 jumped from `6.0033` to `3.6434` (`-0.0746` better than the larger untied baseline).
+
+### 2.2 LR Warmup + Cosine Decay
+- **Change (`train.py`):** Replaced `CosineAnnealingLR` with a pure `get_lr(step, warmup_steps, max_steps, max_lr, min_lr)` function (linear warmup over `[0, warmup_steps)`, cosine decay over `[warmup_steps, max_steps)`, clamped to `min_lr` for `step >= max_steps`). Added `--warmup-steps` (default `200`), updated `optimizer.param_groups` before `optimizer.step()`, and logged `lr` to stdout and `metrics.csv`.
+- **Sanity check:**
+  - `warmup=200, max=5000, 3e-4 -> 3e-5`: `step 0 = 1.50e-06`, `step 99 = 1.50e-04`, `step 199 = 3.00e-04`, `step 200 = 3.00e-04`, `step 2600 = 1.65e-04`, `step 4999 = 3.00e-05`, `step 6000 = 3.00e-05`.
+  - Edge cases `warmup=0` and `max_steps < warmup_steps` passed with no division by zero.
+  - 5-step MPS smoke test (`--max-steps 5 --warmup-steps 3`) verified `lr` column in `metrics.csv` (`1.00e-04 -> 3.00e-04 -> 1.65e-04`).
+
+### 2.3 Gradient Accumulation
+- **Change (`train.py`):** Added `--grad-accum-steps` (default `1`). Moved `optimizer.zero_grad()` before the inner accumulation loop, moved `tokens_since_eval += args.batch_size * args.block_size` inside the loop, and called `(loss_partial / args.grad_accum_steps).backward()` per micro-batch so activation graphs are freed immediately while gradients accumulate in `param.grad`. `clip_grad_norm_`, `get_lr`, and `optimizer.step()` run once per optimizer step.
+- **Sanity check:**
+  - Exact equivalence test (`dropout=0.0`, `batch=8, accum=1` vs `batch=2, accum=4`): **`max grad diff = 1.77e-08`** (float32 rounding noise).
+  - 4-step MPS smoke test (`--batch-size 4 --grad-accum-steps 4 --max-steps 4 --warmup-steps 2`) passed cleanly; `val_loss` dropped `8.1003 -> 7.8449` and `tok/s` reflected the 4x token count (`5,769` vs `2,415` at step 2 with `accum=1`).
+
+### 2.4 Mixed Precision (`torch.amp.autocast`)
+- **Change (`train.py`):** Added `--amp-dtype` (`choices=["fp32", "bf16", "fp16"]`, default `"bf16"`, auto-fallback to `"fp32"` on CPU). Built reusable `ctx = nullcontext()` for `fp32` / `cpu` and `torch.amp.autocast(device_type=device, dtype=...)` otherwise; wrapped forward + loss in both training micro-loop and `estimate_loss()`, keeping `.backward()` outside `autocast`.
+
+#### Apple M4 MPS Benchmark (`101` steps, `batch_size=64`, `block_size=256`, `warmup_steps=20`, `5.85M` params)
+| `--amp-dtype` | `val_loss` @ 50 | `val_loss` @ 100 | `val_ppl` @ 100 | Throughput (`tok/s`) | Notes |
+|---|---:|---:|---:|---:|---|
+| `fp32` | 5.9429 | 5.6494 | 284.13 | ~68,240 | Reference |
+| **`bf16`** | **5.9429** | **5.6495** | **284.14** | **~71,180** (peak `71,485`) | **Matches `fp32` to 4 decimals, +4.3% faster, no `GradScaler` needed** |
+| `fp16` | 6.9803 | 6.6073 | 740.48 | ~71,535 (peak `71,951`) | **Degraded (+0.96 loss) without `GradScaler` due to gradient underflow** |
+
+#### Engineering Observation: `fp16` Underflow vs `bf16` Stability
+- Even on a small 5.85M model, running `fp16` without `GradScaler` caused immediate convergence degradation (`val_ppl 740.5` vs `284.1` at step 100) because small gradients (`< 6e-5`) underflow to zero in 5-bit exponent `fp16`.
+- `bf16` (8-bit exponent, same dynamic range as `fp32`) matched `fp32` loss to `0.0001` with zero scaling overhead and ~4–5% speedup on M4 MPS (modest speedup because a 5.85M / `d=256` model is kernel-launch overhead bound rather than matmul compute bound; larger models benefit much more).
+
+### Official Stage 2 Full Run (5,000 steps, `bf16`, Apple M4 MPS)
+- **Dataset:** TinyStories 100k train (`23,040,586` tokens) / 5k val (`1,053,311` tokens), `FastTokenizer` (`vocab=4096`).
+- **Model:** `MiniGPT` (6 layers, 8 heads, `embed_dim=256`, `ff_dim=1024`, `block_size=256`, `dropout=0.2`), tied `token_emb` <-> `lm_head` (`bias=False`), `N(0, 0.02)` init for `token_emb` and `pos_emb` — **`5,853,184` params** (`-15.2%` vs Stage 1).
+- **Training:** 5,000 steps (`~81.9M` tokens), `batch_size=64`, `grad_accum_steps=1`, `warmup_steps=200`, `lr=3e-4 -> 3e-5` (cosine), `amp_dtype=bf16`, `max_grad_norm=1.0`, `seed=42`, Apple M4 MPS (duration: `20m45s`).
+- **Checkpoints:** `checkpoints/best_model.pt`, `checkpoints/metrics.csv` (Stage 1 baseline archived in `checkpoints/stage1_baseline/`).
+
+#### Stage 1 vs Stage 2 Comparison (same 5,000-step / 81.9M-token budget)
+| Metric | Stage 1 Baseline (`fp32`, untied) | Stage 2 (`bf16`, WT + Warmup) | Delta |
+|---|---:|---:|---:|
+| Parameters | 6,905,856 | **5,853,184** | **-15.2%** (`-1.05M`) |
+| Step 1000 `val_loss` (`ppl`) | 3.1348 (`22.98`) | **3.0011** (`20.11`) | -0.1337 |
+| Step 2000 `val_loss` (`ppl`) | 2.7479 (`15.61`) | **2.5823** (`13.23`) | -0.1656 |
+| Step 2400 `val_loss` (`ppl`) | 2.6736 (`14.49`) | **2.4773** (`11.91`) | Matches Stage 1 5000-step final at **48% of budget!** |
+| Step 3000 `val_loss` (`ppl`) | 2.5810 (`13.21`) | **2.3620** (`10.61`) | -0.2190 |
+| Step 4000 `val_loss` (`ppl`) | 2.5072 (`12.27`) | **2.2818** (`9.79`) | -0.2254 |
+| Final `train_loss` (step 4999) | 2.4466 | **2.2107** | -0.2359 |
+| **Best `val_loss`** | 2.4764 | **2.2446** | **-0.2318** |
+| **Best `val_ppl`** | 11.90 | **9.44** | **-2.46 (-20.7%)** |
+| Throughput (`tok/s`) | ~67,000 | **~71,200** | **+6.3%** |
+
+- **Key Takeaway:** Weight tying + matched `N(0, 0.02)` embedding init + LR warmup + `bf16` cut parameter count by **15.2%**, sped up training by **+6.3%**, reached Stage 1's final validation loss in **less than half the training steps** (step 2400 vs 4999), and reduced final validation perplexity by **20.7%** (`11.90 -> 9.44`).
+- **Generation sanity check:** Verified `generate.py` loads the tied `bias=False` checkpoint cleanly and produces coherent TinyStories continuations.
