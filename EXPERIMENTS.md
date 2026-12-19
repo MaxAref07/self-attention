@@ -101,3 +101,22 @@ Running log of training runs, benchmarks, sanity checks, and debugging cases for
 
 - **Key Takeaway:** Weight tying + matched `N(0, 0.02)` embedding init + LR warmup + `bf16` cut parameter count by **15.2%**, sped up training by **+6.3%**, reached Stage 1's final validation loss in **less than half the training steps** (step 2400 vs 4999), and reduced final validation perplexity by **20.7%** (`11.90 -> 9.44`).
 - **Generation sanity check:** Verified `generate.py` loads the tied `bias=False` checkpoint cleanly and produces coherent TinyStories continuations.
+
+---
+
+## Stage 3 — GPT -> Llama Evolution via Ablations
+
+All intermediate Stage 3 ablations share a fixed **1,001-step** budget (`~16.4M` tokens, `batch_size=64`, `block_size=256`, `warmup_steps=200`, `lr=3e-4 -> 3e-5` cosine, `amp_dtype=bf16`, `seed=42`, Apple M4 MPS), followed by a full 5,000-step final Llama run vs Stage 2.
+
+### 3.1 `LayerNorm` -> `RMSNorm`
+- **Change (`model.py`):** Implemented `RMSNorm(nn.Module)` from scratch (`fp32` upcast for `mean(x^2)` + `torch.rsqrt(mean_sq + eps)` -> `.type_as(x) * weight`, `eps=1e-6`, no centering / no `bias`). Replaced `nn.LayerNorm` in `TransformerBlock` (`norm1`, `norm2`) and `MiniGPT` (`ln_f`).
+- **Parameters:** `5,849,856` (`-3,328` vs Stage 2 `5,853,184`, removing `13 * 256` bias weights).
+- **Sanity check:** Bit-exact match against PyTorch `F.rms_norm` in `fp32` (`max diff = 0.0` for forward, `dx`, and `dw`) and `bf16` (`max diff = 0.0`); finite outputs/grads on zero vectors; MPS `bf16` autocast pass clean.
+- **1,001-Step Ablation Run (`checkpoints/stage3_rmsnorm/`, `4m57s`):**
+  - Step 0: `train_loss=8.3745`, `val_loss=8.3688`, `val_ppl=4310.52`, `lr=1.50e-06`
+  - Step 200 (exact same LR `3.00e-04` as Stage 2): `train_loss=4.5112`, `val_loss=4.5293`, `val_ppl=92.69` (vs Stage 2 `val_loss=4.5193`, `val_ppl=91.77`)
+  - Step 400: `train_loss=3.7882`, `val_loss=3.8106`, `val_ppl=45.18`, `lr=2.61e-04`
+  - Step 600: `train_loss=3.4982`, `val_loss=3.5123`, `val_ppl=33.52`, `lr=1.65e-04`
+  - Step 800: `train_loss=3.3457`, `val_loss=3.3784`, `val_ppl=29.33`, `lr=6.98e-05`
+  - Step 1000 (best): `train_loss=3.2647`, **`val_loss=3.2995`**, **`val_ppl=27.10`**, `~62,500 tok/s`
+- **Engineering Observation (Unfused Python vs Fused C++/MPS Kernel):** Although `RMSNorm` performs less math than `LayerNorm`, our pure-Python implementation ran at `~62,500 tok/s` vs `~71,200 tok/s` (`-12%`) for PyTorch's fused `nn.LayerNorm` on M4 MPS. On a small `d=256` model, launching ~7 separate eager MPS ops per norm across 13 norm layers adds noticeable kernel-launch overhead compared to a single fused kernel — a clear practical demonstration of why production LLMs rely on fused kernels (`F.rms_norm`, Triton, or `torch.compile`).

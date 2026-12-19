@@ -1,8 +1,7 @@
-import math
-
 import torch
 import torch.nn.functional as F
-from torch import nn
+from torch import nn, mean
+
 
 def scaled_dot_product_attention(Q, K, V, mask=None):
     d_k = Q.shape[-1]
@@ -41,6 +40,16 @@ class MultiHeadAttention(nn.Module):
         out = out.transpose(1, 2).contiguous().view(B, T, C)
         return self.out(out)
 
+class RMSNorm(nn.Module):
+    def __init__(self, embed_dim, eps=1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(embed_dim))
+        self.eps = eps
+
+    def forward(self, token):
+        x = token.float()
+        return (x * torch.rsqrt(mean(x**2, dim = -1, keepdim = True) + self.eps)).type_as(token) * self.weight
+
 class TransformerBlock(nn.Module):
     def __init__(self, embed_dim=64, num_heads=4, ff_dim=128, dropout=0.2):
         super().__init__()
@@ -51,8 +60,8 @@ class TransformerBlock(nn.Module):
             nn.Linear(ff_dim, embed_dim),
         )
         self.dropout = nn.Dropout(dropout)
-        self.norm1 = nn.LayerNorm(embed_dim)
-        self.norm2 = nn.LayerNorm(embed_dim)
+        self.norm1 = RMSNorm(embed_dim)
+        self.norm2 = RMSNorm(embed_dim)
 
     def forward(self, x, allowed_mask=None):
         attn_output = self.attention(self.norm1(x), mask=allowed_mask)
@@ -83,7 +92,7 @@ class MiniGPT(nn.Module):
             for _ in range(num_layers)
         ])
 
-        self.ln_f = nn.LayerNorm(embed_dim)
+        self.ln_f = RMSNorm(embed_dim)
         self.lm_head = nn.Linear(embed_dim, vocab_size, bias=False)
         self.token_emb.weight = self.lm_head.weight
         nn.init.normal_(self.token_emb.weight, mean=0, std=0.02)
