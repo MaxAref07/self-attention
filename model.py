@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -82,7 +84,10 @@ class MiniGPT(nn.Module):
         ])
 
         self.ln_f = nn.LayerNorm(embed_dim)
-        self.lm_head = nn.Linear(embed_dim, vocab_size)
+        self.lm_head = nn.Linear(embed_dim, vocab_size, bias=False)
+        self.token_emb.weight = self.lm_head.weight
+        nn.init.normal_(self.token_emb.weight, mean=0, std=0.02)
+        nn.init.normal_(self.pos_emb.weight, mean=0, std=0.02)
 
     def forward(self, idx):
         B, T = idx.shape
