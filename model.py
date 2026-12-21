@@ -77,10 +77,8 @@ class TransformerBlock(nn.Module):
     def __init__(self, embed_dim=64, num_heads=4, ff_dim=128, dropout=0.2):
         super().__init__()
         self.attention = MultiHeadAttention(embed_dim, num_heads)
-        self.ff = nn.Sequential(
-            nn.Linear(embed_dim, ff_dim),
-            nn.GELU(),
-            nn.Linear(ff_dim, embed_dim),
+        self.ff = SwiGLU(
+            embed_dim, ff_dim
         )
         self.dropout = nn.Dropout(dropout)
         self.norm1 = RMSNorm(embed_dim)
@@ -156,3 +154,13 @@ class MiniGPT(nn.Module):
                 break
             idx = torch.cat([idx, next_token], dim=1)
         return idx
+
+class SwiGLU(nn.Module):
+    def __init__(self, embed_dim, ff_dim):
+        super().__init__()
+        self.w_gate = nn.Linear(embed_dim, ff_dim, bias=False)
+        self.w_up = nn.Linear(embed_dim, ff_dim, bias=False)
+        self.w_down = nn.Linear(ff_dim, embed_dim, bias=False)
+        self.SiLU = nn.SiLU()
+    def forward(self, x):
+        return self.w_down(self.SiLU(self.w_gate(x)) * self.w_up(x))

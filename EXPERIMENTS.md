@@ -144,3 +144,17 @@ All intermediate Stage 3 ablations share a fixed **1,001-step** budget (`~16.4M`
   | **256** | **`3.0872` (`21.92`)** | — | Training length |
   | **384 (1.5x)** | **`3.0773` (`21.70`)** | **`3.0740` (`21.63`)** | Better than `T=256` with zero fine-tuning! |
   | **512 (2.0x)** | **`3.1095` (`22.41`)** | **`3.1204` (`22.66`)** | Only `+0.022` loss at 2x unseen length (learned `pos_emb` crashes at `T=257`) |
+
+### 3.3 `MLP (GELU)` -> `SwiGLU`
+- **Change (`model.py`):** Implemented `SwiGLU(nn.Module)` (`w_down(SiLU(w_gate(x)) * w_up(x))`, `bias=False` on all 3 projections) and replaced `nn.Sequential(Linear, GELU, Linear)` in `TransformerBlock`. Adjusted `--ff-dim` from `1024` (`4d`) to `704` (`(2/3) * 1024 = 682.67` rounded to multiple of `64`) for fair parameter parity (`3 * d * h ≈ 2 * d * 4d`).
+- **Parameters:** `5,874,944` (`+90,624` / `+1.57%` vs Step 3.2 `5,784,320`, virtually identical to Stage 2's `5,853,184`).
+- **Sanity check:** Verified shapes `(B, T, 256)`, `540,672` params/block, finite non-zero gradients on `w_gate`/`w_up`/`w_down`, and clean MPS `bf16` autocast pass.
+- **1,001-Step Ablation Run (`checkpoints/stage3_swiglu/`, `--ff-dim 704`, `7m15s`) vs Step 3.2 (`RoPE + GELU`):**
+  | Step | `RoPE + GELU` (`ff=1024`, `5.78M`) | `RoPE + SwiGLU` (`ff=704`, `5.87M`) | Delta |
+  |---:|---:|---:|---:|
+  | 200 | `4.4472` (`ppl 85.39`) | `4.6901` (`ppl 108.87`) | `+0.2429` (slower early warmup) |
+  | 400 | `3.5187` (`ppl 33.74`) | `3.5209` (`ppl 33.82`) | `+0.0022` (caught up) |
+  | 600 | `3.2453` (`ppl 25.67`) | **`3.2349`** (`ppl 25.40`) | `-0.0104` |
+  | 800 | `3.1079` (`ppl 22.37`) | **`3.0822`** (`ppl 21.81`) | `-0.0257` |
+  | **1000 (best)** | `3.0904` (`ppl 21.99`) | **`3.0631`** (**`ppl 21.39`**) | **`-0.0273` (`-2.7%` ppl)** |
+- **Engineering Observation:** SwiGLU started slightly slower during warmup (multiplicative gating takes a few hundred steps to align), overtook GELU by step 600, and finished `-0.0273` val loss ahead (with the gap widening at later steps — expected to grow further on a 5,000-step run). Throughput was `~42k tok/s` vs `~55k tok/s` due to 3 separate linear projections (`w_gate`, `w_up`, `w_down`) instead of 2; in production LLMs, `w_gate` and `w_up` are commonly fused into a single `Linear(d, 2 * h)` + `.chunk(2, dim=-1)`.
