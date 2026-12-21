@@ -2,7 +2,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn, mean
 
-
 def scaled_dot_product_attention(Q, K, V, mask=None):
     d_k = Q.shape[-1]
     scores = Q @ K.transpose(-2, -1) / (d_k ** 0.5)
@@ -17,6 +16,26 @@ def scaled_dot_product_attention(Q, K, V, mask=None):
 def causal_mask(seq_len, device=None):
     return torch.tril(torch.ones(seq_len, seq_len, device=device, dtype=torch.bool))
 
+def compute_rope_cos_sin(seq_len, head_dim, device, base = 10000.0):
+    pair_ids = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
+    thetas = base ** (-pair_ids / head_dim)
+    tokens = torch.arange(seq_len, dtype=torch.float32, device=device)
+    rotations = torch.outer(tokens, thetas)
+    rotations_doubled = torch.cat((rotations, rotations), dim=-1)
+    sin_rotations = torch.unsqueeze(torch.unsqueeze(torch.sin(rotations_doubled), dim=0), dim=0)
+    cos_rotations = torch.unsqueeze(torch.unsqueeze(torch.cos(rotations_doubled), dim=0), dim=0)
+
+    return cos_rotations, sin_rotations
+
+def rotate_half(x):
+    half = x.shape[-1] // 2
+    first_half = x[..., :half]
+    second_half = x[..., half:]
+    return torch.cat((-second_half, first_half), dim=-1)
+
+def apply_rope(x, cos, sin):
+    return (x * cos + rotate_half(x) * sin).type_as(x)
+
 class MultiHeadAttention(nn.Module):
     def __init__(self, embed_dim, num_heads):
         super().__init__()
@@ -24,17 +43,21 @@ class MultiHeadAttention(nn.Module):
         self.embed_dim = embed_dim
         self.num_heads = num_heads
         self.head_dim = embed_dim // num_heads
+        assert self.head_dim % 2 == 0, "head_dim must be even for RoPE"
 
         self.q = nn.Linear(embed_dim, embed_dim)
         self.k = nn.Linear(embed_dim, embed_dim)
         self.v = nn.Linear(embed_dim, embed_dim)
         self.out = nn.Linear(embed_dim, embed_dim)
 
-    def forward(self, x, mask=None):
+    def forward(self, x, cos, sin, mask=None):
         B, T, C = x.shape
         x_q = self.q(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
         x_k = self.k(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
         x_v = self.v(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+
+        x_q = apply_rope(x_q, cos, sin)
+        x_k = apply_rope(x_k, cos, sin)
 
         out, _ = scaled_dot_product_attention(x_q, x_k, x_v, mask=mask)
         out = out.transpose(1, 2).contiguous().view(B, T, C)
@@ -63,8 +86,8 @@ class TransformerBlock(nn.Module):
         self.norm1 = RMSNorm(embed_dim)
         self.norm2 = RMSNorm(embed_dim)
 
-    def forward(self, x, allowed_mask=None):
-        attn_output = self.attention(self.norm1(x), mask=allowed_mask)
+    def forward(self, x, cos, sin, allowed_mask=None):
+        attn_output = self.attention(self.norm1(x), cos, sin, mask=allowed_mask)
         x = x + self.dropout(attn_output)
         ff_output = self.ff(self.norm2(x))
         x = x + self.dropout(ff_output)
@@ -85,7 +108,6 @@ class MiniGPT(nn.Module):
         self.max_seq_len = max_seq_len
 
         self.token_emb = nn.Embedding(vocab_size, embed_dim)
-        self.pos_emb = nn.Embedding(max_seq_len, embed_dim)
 
         self.blocks = nn.ModuleList([
             TransformerBlock(embed_dim, num_heads, ff_dim, dropout)
@@ -95,19 +117,22 @@ class MiniGPT(nn.Module):
         self.ln_f = RMSNorm(embed_dim)
         self.lm_head = nn.Linear(embed_dim, vocab_size, bias=False)
         self.token_emb.weight = self.lm_head.weight
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
         nn.init.normal_(self.token_emb.weight, mean=0, std=0.02)
-        nn.init.normal_(self.pos_emb.weight, mean=0, std=0.02)
 
     def forward(self, idx):
         B, T = idx.shape
         device = idx.device
 
-        positions = torch.arange(T, device=device)
-        x = self.token_emb(idx) + self.pos_emb(positions)
+        x = self.token_emb(idx)
         mask = causal_mask(T, device=device)
 
+        cos, sin = compute_rope_cos_sin(T, self.head_dim, device=device)
+
         for block in self.blocks:
-            x = block(x, allowed_mask=mask)
+            x = block(x, cos, sin, allowed_mask=mask)
 
         x = self.ln_f(x)
         logits = self.lm_head(x)

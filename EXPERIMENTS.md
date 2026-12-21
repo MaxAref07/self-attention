@@ -120,3 +120,27 @@ All intermediate Stage 3 ablations share a fixed **1,001-step** budget (`~16.4M`
   - Step 800: `train_loss=3.3457`, `val_loss=3.3784`, `val_ppl=29.33`, `lr=6.98e-05`
   - Step 1000 (best): `train_loss=3.2647`, **`val_loss=3.2995`**, **`val_ppl=27.10`**, `~62,500 tok/s`
 - **Engineering Observation (Unfused Python vs Fused C++/MPS Kernel):** Although `RMSNorm` performs less math than `LayerNorm`, our pure-Python implementation ran at `~62,500 tok/s` vs `~71,200 tok/s` (`-12%`) for PyTorch's fused `nn.LayerNorm` on M4 MPS. On a small `d=256` model, launching ~7 separate eager MPS ops per norm across 13 norm layers adds noticeable kernel-launch overhead compared to a single fused kernel — a clear practical demonstration of why production LLMs rely on fused kernels (`F.rms_norm`, Triton, or `torch.compile`).
+
+### 3.2 Learned Positional Embeddings -> `RoPE`
+- **Change (`model.py`):** Removed `self.pos_emb` (`nn.Embedding(max_seq_len, embed_dim)`). Implemented real-valued `compute_rope_cos_sin` (`fp32`, `base=10000.0`), `rotate_half`, and `apply_rope` (preserving input dtype via `.type_as(x)`). Applied `RoPE` to `Q` and `K` only (leaving `V` untouched) inside `MultiHeadAttention.forward`.
+- **Parameters:** `5,784,320` (`-65,536` vs Step 3.1 `5,849,856`).
+- **Sanity check:**
+  - Relative-position invariance `dot(RoPE(q, 7), RoPE(k, 2))` vs `dot(RoPE(q, 107), RoPE(k, 102))`: `diff = 1.91e-06`.
+  - Norm preservation `||RoPE(x)|| == ||x||`: `diff = 0.00e+00`.
+  - Pure `bf16` (no autocast) and MPS `bf16` autocast forward/backward passed at `T = 64, 256, 512`.
+- **1,001-Step Ablation Run (`checkpoints/stage3_rope/`, `5m30s`) vs Step 3.1 (`RMSNorm + pos_emb`):**
+  | Step | `RMSNorm + pos_emb` (`5.85M`) | `RMSNorm + RoPE` (`5.78M`) | Delta |
+  |---:|---:|---:|---:|
+  | 200 | `4.5293` (`ppl 92.69`) | **`4.4472`** (`ppl 85.39`) | `-0.0821` |
+  | 400 | `3.8106` (`ppl 45.18`) | **`3.5187`** (`ppl 33.74`) | `-0.2919` |
+  | 600 | `3.5123` (`ppl 33.52`) | **`3.2453`** (`ppl 25.67`) | `-0.2670` |
+  | 800 | `3.3784` (`ppl 29.33`) | **`3.1079`** (`ppl 22.37`) | `-0.2705` |
+  | **1000 (best)** | `3.2995` (`ppl 27.10`) | **`3.0904`** (**`ppl 21.99`**) | **`-0.2091` (`-18.9%` ppl!)** |
+  - Throughput: `~55,000 tok/s` (vs `~62,500 tok/s` in Step 3.1 due to eager Python `rotate_half` / `apply_rope` ops across 6 layers).
+- **Context-Length Extrapolation Test (model trained strictly at `T = 256`):**
+  | Eval Context `T` | Overall `val_loss` (`ppl`) | Extrapolated Tail `[256:T]` `val_loss` (`ppl`) | Notes |
+  |---:|---:|---:|---|
+  | 128 | `3.1422` (`23.16`) | — | Shorter context |
+  | **256** | **`3.0872` (`21.92`)** | — | Training length |
+  | **384 (1.5x)** | **`3.0773` (`21.70`)** | **`3.0740` (`21.63`)** | Better than `T=256` with zero fine-tuning! |
+  | **512 (2.0x)** | **`3.1095` (`22.41`)** | **`3.1204` (`22.66`)** | Only `+0.022` loss at 2x unseen length (learned `pos_emb` crashes at `T=257`) |
