@@ -158,3 +158,17 @@ All intermediate Stage 3 ablations share a fixed **1,001-step** budget (`~16.4M`
   | 800 | `3.1079` (`ppl 22.37`) | **`3.0822`** (`ppl 21.81`) | `-0.0257` |
   | **1000 (best)** | `3.0904` (`ppl 21.99`) | **`3.0631`** (**`ppl 21.39`**) | **`-0.0273` (`-2.7%` ppl)** |
 - **Engineering Observation:** SwiGLU started slightly slower during warmup (multiplicative gating takes a few hundred steps to align), overtook GELU by step 600, and finished `-0.0273` val loss ahead (with the gap widening at later steps — expected to grow further on a 5,000-step run). Throughput was `~42k tok/s` vs `~55k tok/s` due to 3 separate linear projections (`w_gate`, `w_up`, `w_down`) instead of 2; in production LLMs, `w_gate` and `w_up` are commonly fused into a single `Linear(d, 2 * h)` + `.chunk(2, dim=-1)`.
+
+### 3.4 `MHA` -> `GQA` (Grouped-Query Attention)
+- **Change (`model.py`, `train.py`):** Replaced `MultiHeadAttention` with `GroupedQueryAttention` supporting `num_kv_heads` (`None` defaults to `num_heads` for MHA parity). Compressed `self.k` and `self.v` outputs to `num_kv_heads * head_dim`, applied `RoPE` to `x_q` and `x_k` before expanding KV heads via `repeat_interleave(group_size, dim=1)`. Added `--num-kv-heads` CLI flag and saved it in `model_config`.
+- **Parameters (`num_kv_heads=2`, 4:1 Q:KV ratio):** `5,282,816` (`-592,128` / **-10.1%** vs Step 3.3 `5,874,944`, **4x smaller KV-cache**).
+- **Sanity check:** Verified `num_kv_heads = None / 8 / 2 / 1` (MHA / GQA / MQA) parameter counts (`5.87M / 5.87M / 5.28M / 5.18M`), shapes, gradients, and MPS `bf16` autocast.
+- **1,001-Step Ablation Run (`checkpoints/stage3_gqa/`, `--ff-dim 704 --num-kv-heads 2`, `5m39s`) vs Step 3.3 (`SwiGLU + MHA`):**
+  | Step | `SwiGLU + MHA` (`8 KV`, `5.87M`) | `SwiGLU + GQA` (`2 KV`, `5.28M`) | Delta |
+  |---:|---:|---:|---:|
+  | 200 | `4.6901` (`ppl 108.87`) | **`4.5229`** (`ppl 92.10`) | `-0.1672` |
+  | 400 | `3.5209` (`ppl 33.82`) | **`3.5179`** (`ppl 33.71`) | `-0.0030` |
+  | 600 | `3.2349` (`ppl 25.40`) | **`3.2340`** (`ppl 25.38`) | `-0.0009` |
+  | 800 | `3.0822` (`ppl 21.81`) | `3.1450` (`ppl 23.22`) | `+0.0628` |
+  | **1000 (best)** | **`3.0631`** (`ppl 21.39`) | `3.1116` (`ppl 22.46`) | `+0.0485` (`+1.06` ppl for **4x smaller KV-cache & -10.1% params**) |
+- **Engineering Observation:** GQA with a 4:1 ratio (`8 Q / 2 KV`, matching Llama-3 8B's ratio) traded only `+0.0485` val loss while cutting total parameters by **10.1%**, shrinking KV-cache memory by **4x**, and running **+27% faster** (`~53,300 tok/s` vs `~42,000 tok/s`, `5m39s` vs `7m15s`). Compared to the `RMSNorm + pos_emb` anchor (`3.2995` / `ppl 27.10`), the full Llama block (`RMSNorm + RoPE + SwiGLU + GQA`) is still **`-0.1879` loss / `-4.64` ppl (`-17.1%`) better** with `567k` fewer parameters.

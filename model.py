@@ -36,28 +36,37 @@ def rotate_half(x):
 def apply_rope(x, cos, sin):
     return (x * cos + rotate_half(x) * sin).type_as(x)
 
-class MultiHeadAttention(nn.Module):
-    def __init__(self, embed_dim, num_heads):
+class GroupedQueryAttention(nn.Module):
+    def __init__(self, embed_dim, num_heads, num_kv_heads=None):
         super().__init__()
         assert embed_dim % num_heads == 0, "embed_dim must be divisible by num_heads"
+        if num_kv_heads is None:
+            self.num_kv_heads = num_heads
+        else:
+            self.num_kv_heads = num_kv_heads
+            assert num_heads % num_kv_heads == 0, "num_heads must be divisible by num_kv_heads"
+        self.group_size = num_heads // self.num_kv_heads
         self.embed_dim = embed_dim
         self.num_heads = num_heads
         self.head_dim = embed_dim // num_heads
         assert self.head_dim % 2 == 0, "head_dim must be even for RoPE"
 
         self.q = nn.Linear(embed_dim, embed_dim)
-        self.k = nn.Linear(embed_dim, embed_dim)
-        self.v = nn.Linear(embed_dim, embed_dim)
+        self.k = nn.Linear(embed_dim, self.num_kv_heads * self.head_dim)
+        self.v = nn.Linear(embed_dim, self.num_kv_heads * self.head_dim)
         self.out = nn.Linear(embed_dim, embed_dim)
 
     def forward(self, x, cos, sin, mask=None):
         B, T, C = x.shape
         x_q = self.q(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
-        x_k = self.k(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
-        x_v = self.v(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
-
+        x_k = self.k(x).view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        x_v = self.v(x).view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
         x_q = apply_rope(x_q, cos, sin)
         x_k = apply_rope(x_k, cos, sin)
+
+        if self.group_size > 1:
+            x_k = x_k.repeat_interleave(self.group_size, dim = 1)
+            x_v = x_v.repeat_interleave(self.group_size, dim = 1)
 
         out, _ = scaled_dot_product_attention(x_q, x_k, x_v, mask=mask)
         out = out.transpose(1, 2).contiguous().view(B, T, C)
@@ -74,9 +83,9 @@ class RMSNorm(nn.Module):
         return (x * torch.rsqrt(mean(x**2, dim = -1, keepdim = True) + self.eps)).type_as(token) * self.weight
 
 class TransformerBlock(nn.Module):
-    def __init__(self, embed_dim=64, num_heads=4, ff_dim=128, dropout=0.2):
+    def __init__(self, embed_dim=64, num_heads=4, ff_dim=128, dropout=0.2, num_kv_heads=None):
         super().__init__()
-        self.attention = MultiHeadAttention(embed_dim, num_heads)
+        self.attention = GroupedQueryAttention(embed_dim, num_heads, num_kv_heads)
         self.ff = SwiGLU(
             embed_dim, ff_dim
         )
@@ -101,6 +110,7 @@ class MiniGPT(nn.Module):
         ff_dim=128,
         num_layers=2,
         dropout=0.2,
+        num_kv_heads=None
     ):
         super().__init__()
         self.max_seq_len = max_seq_len
@@ -108,7 +118,7 @@ class MiniGPT(nn.Module):
         self.token_emb = nn.Embedding(vocab_size, embed_dim)
 
         self.blocks = nn.ModuleList([
-            TransformerBlock(embed_dim, num_heads, ff_dim, dropout)
+            TransformerBlock(embed_dim, num_heads, ff_dim, dropout, num_kv_heads)
             for _ in range(num_layers)
         ])
 
