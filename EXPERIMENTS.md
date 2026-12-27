@@ -194,3 +194,24 @@ All intermediate Stage 3 ablations share a fixed **1,001-step** budget (`~16.4M`
   | **MPS** | 200 | `1.171s` (`170.8 tok/s`) | `1.129s` (`177.1 tok/s`) | `1.04x` |
   | **MPS** | 400 | `1.790s` (`223.4 tok/s`) | `1.765s` (`226.6 tok/s`) | `1.01x` |
 - **Engineering Observation (CPU vs MPS at `batch=1`):** On CPU (compute-bound), cutting generation from `O(N^2)` to `O(N)` yields up to **5.40x speedup** (`~965 tok/s` peak). On M4 MPS at `batch=1` for a tiny `5.28M` model, eager Python/Metal kernel-launch overhead (~4ms/step) dominates whether `T=1` or `T=256`, making CPU with KV-cache ~3x faster than eager MPS for single-sequence inference (whereas MPS dominates batched training `batch_size=64` by >10x). Pre-allocating a static KV-cache buffer (avoiding `torch.cat` per step) + `torch.compile` / CUDA Graphs is how production engines eliminate this launch overhead.
+
+### Official Stage 3 Full Llama Run (5,000 steps, `bf16`, Apple M4 MPS)
+- **Dataset:** TinyStories 100k train (`23,040,586` tokens) / 5k val (`1,053,311` tokens), `FastTokenizer` (`vocab=4096`).
+- **Model:** Llama-style `MiniGPT` (`RMSNorm + RoPE + SwiGLU(ff=704) + GQA(8 Q / 2 KV) + Weight Tying`), 6 layers, `embed_dim=256`, `block_size=256`, `dropout=0.2` — **`5,282,816` params** (**-23.5%** vs Stage 1, **-9.7%** vs Stage 2, **4x smaller KV-cache**).
+- **Training:** 5,000 steps (`~81.9M` tokens), `batch_size=64`, `grad_accum_steps=1`, `warmup_steps=200`, `lr=3e-4 -> 3e-5` (cosine), `amp_dtype=bf16`, `max_grad_norm=1.0`, `seed=42`, Apple M4 MPS (duration: `27m26s`, `~53,600 tok/s`).
+- **Checkpoints:** `checkpoints/best_model.pt`, `checkpoints/metrics.csv` (Stage 2 baseline archived in `checkpoints/stage2_baseline/`).
+
+#### Stage 1 vs Stage 2 vs Stage 3 Comparison (same 5,000-step / 81.9M-token budget)
+| Metric | Stage 1 (GPT-2, `fp32`) | Stage 2 (GPT-2 + Eng, `bf16`) | Stage 3 (Llama, `bf16`) | Stage 3 vs Stage 1 |
+|---|---:|---:|---:|---:|
+| Parameters | 6,905,856 | 5,853,184 | **5,282,816** | **-23.5%** (`-1.62M`) |
+| KV-Cache per layer | — (no cache) | — (no cache) | **4x smaller (GQA 2 KV)** | **up to 5.4x faster decode (CPU)** |
+| Step 1000 `val_loss` (`ppl`) | 3.1348 (`22.98`) | 3.0011 (`20.11`) | **2.8711** (`17.66`) | `-0.2637` |
+| Step 2000 `val_loss` (`ppl`) | 2.7479 (`15.61`) | 2.5823 (`13.23`) | **2.4805** (`11.95`) | Matches Stage 1 5000-step at **40% budget!** |
+| Step 3000 `val_loss` (`ppl`) | 2.5810 (`13.21`) | 2.3620 (`10.61`) | **2.3163** (`10.14`) | `-0.2647` |
+| Step 4000 `val_loss` (`ppl`) | 2.5072 (`12.27`) | 2.2818 (`9.79`) | **2.2554** (`9.54`) | `-0.2518` |
+| **Best `val_loss`** | 2.4764 | 2.2446 | **2.1951** (step 4800) | **`-0.2813`** |
+| **Best `val_ppl`** | 11.90 | 9.44 | **8.98** | **`-2.92 (-24.5%)`** |
+
+- **Key Takeaway:** Evolving from GPT-2 to a full Llama architecture (`RMSNorm + RoPE + SwiGLU + GQA + KV-Cache`) reduced total parameters by **23.5%** (`6.91M -> 5.28M`), shrank KV-cache memory by **4x**, unlocked **2x context-length extrapolation** without fine-tuning, sped up CPU autoregressive generation by up to **5.4x** (`~965 tok/s`), and broke below **9.0 validation perplexity** (`11.90 -> 9.44 -> 8.98`, **-24.5%**) on the exact same 81.9M-token budget.
+- **Generation sanity check:** Verified `generate.py` with `checkpoints/best_model.pt` (`kv_cache=True`, `774 tok/s` on CPU) produces coherent TinyStories continuations.
