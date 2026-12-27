@@ -47,6 +47,7 @@ def estimate_loss(model, train_data, val_data, batch_size, block_size, device, e
 def parse_args():
     parser = argparse.ArgumentParser(description="Train MiniGPT with scratch BPE tokenizer.")
     parser.add_argument("--amp-dtype", type=str, default="bf16", choices=["fp32", "bf16", "fp16"])
+    parser.add_argument("--num-kv-heads", type=int, default=2)
     parser.add_argument("--grad-accum-steps", type=int, default=1)
     parser.add_argument("--warmup-steps", type=int, default=200)
     parser.add_argument("--train-path", type=str, default="data/tinystories_train_100k.txt")
@@ -58,7 +59,7 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--embed-dim", type=int, default=256)
     parser.add_argument("--num-heads", type=int, default=8)
-    parser.add_argument("--ff-dim", type=int, default=1024)
+    parser.add_argument("--ff-dim", type=int, default=704)
     parser.add_argument("--num-layers", type=int, default=6)
     parser.add_argument("--dropout", type=float, default=0.2)
     parser.add_argument("--lr", type=float, default=3e-4)
@@ -111,6 +112,7 @@ def train(args):
     val_data = load_or_encode_tokens(args.val_path, tok, cache_path=f"data/val_v{tok.vocab_size}.bin")
 
     model_config = {
+        "num_kv_heads": args.num_kv_heads,
         "vocab_size": tok.vocab_size,
         "max_seq_len": args.block_size,
         "embed_dim": args.embed_dim,

@@ -1,4 +1,5 @@
 import argparse
+import time
 import torch
 
 from tokenizer import FastTokenizer
@@ -43,7 +44,9 @@ def parse_args():
     parser.add_argument("--max-new-tokens", type=int, default=200)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--top-k", type=int, default=10)
+    parser.add_argument("--no-cache", action="store_true", help="Disable KV-cache during generation.")
     parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--num-heads", type=int, default=8)
     return parser.parse_args()
 
 def main():
@@ -59,14 +62,32 @@ def main():
     eos_ids = tok.encode("<|endoftext|>")
     eos_token_id = eos_ids[0] if len(eos_ids) == 1 else None
 
+    use_cache = not args.no_cache
+    if device == "mps":
+        torch.mps.synchronize()
+    elif device == "cuda":
+        torch.cuda.synchronize()
+
+    t0 = time.perf_counter()
     out = model.generate(
         context,
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
         top_k=args.top_k,
         eos_token_id=eos_token_id,
+        use_cache=use_cache,
     )
+    if device == "mps":
+        torch.mps.synchronize()
+    elif device == "cuda":
+        torch.cuda.synchronize()
+    elapsed = time.perf_counter() - t0
+
+    num_new_tokens = out.shape[1] - context.shape[1]
+    tok_per_sec = num_new_tokens / elapsed if elapsed > 0 else 0.0
+
     print(tok.decode(out[0].tolist()))
+    print(f"\n[Generated {num_new_tokens} tokens in {elapsed:.3f}s ({tok_per_sec:.1f} tok/s) | kv_cache={use_cache}]")
 
 if __name__ == "__main__":
     main()

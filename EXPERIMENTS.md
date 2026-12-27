@@ -101,3 +101,117 @@ Running log of training runs, benchmarks, sanity checks, and debugging cases for
 
 - **Key Takeaway:** Weight tying + matched `N(0, 0.02)` embedding init + LR warmup + `bf16` cut parameter count by **15.2%**, sped up training by **+6.3%**, reached Stage 1's final validation loss in **less than half the training steps** (step 2400 vs 4999), and reduced final validation perplexity by **20.7%** (`11.90 -> 9.44`).
 - **Generation sanity check:** Verified `generate.py` loads the tied `bias=False` checkpoint cleanly and produces coherent TinyStories continuations.
+
+---
+
+## Stage 3 — GPT -> Llama Evolution via Ablations
+
+All intermediate Stage 3 ablations share a fixed **1,001-step** budget (`~16.4M` tokens, `batch_size=64`, `block_size=256`, `warmup_steps=200`, `lr=3e-4 -> 3e-5` cosine, `amp_dtype=bf16`, `seed=42`, Apple M4 MPS), followed by a full 5,000-step final Llama run vs Stage 2.
+
+### 3.1 `LayerNorm` -> `RMSNorm`
+- **Change (`model.py`):** Implemented `RMSNorm(nn.Module)` from scratch (`fp32` upcast for `mean(x^2)` + `torch.rsqrt(mean_sq + eps)` -> `.type_as(x) * weight`, `eps=1e-6`, no centering / no `bias`). Replaced `nn.LayerNorm` in `TransformerBlock` (`norm1`, `norm2`) and `MiniGPT` (`ln_f`).
+- **Parameters:** `5,849,856` (`-3,328` vs Stage 2 `5,853,184`, removing `13 * 256` bias weights).
+- **Sanity check:** Bit-exact match against PyTorch `F.rms_norm` in `fp32` (`max diff = 0.0` for forward, `dx`, and `dw`) and `bf16` (`max diff = 0.0`); finite outputs/grads on zero vectors; MPS `bf16` autocast pass clean.
+- **1,001-Step Ablation Run (`checkpoints/stage3_rmsnorm/`, `4m57s`):**
+  - Step 0: `train_loss=8.3745`, `val_loss=8.3688`, `val_ppl=4310.52`, `lr=1.50e-06`
+  - Step 200 (exact same LR `3.00e-04` as Stage 2): `train_loss=4.5112`, `val_loss=4.5293`, `val_ppl=92.69` (vs Stage 2 `val_loss=4.5193`, `val_ppl=91.77`)
+  - Step 400: `train_loss=3.7882`, `val_loss=3.8106`, `val_ppl=45.18`, `lr=2.61e-04`
+  - Step 600: `train_loss=3.4982`, `val_loss=3.5123`, `val_ppl=33.52`, `lr=1.65e-04`
+  - Step 800: `train_loss=3.3457`, `val_loss=3.3784`, `val_ppl=29.33`, `lr=6.98e-05`
+  - Step 1000 (best): `train_loss=3.2647`, **`val_loss=3.2995`**, **`val_ppl=27.10`**, `~62,500 tok/s`
+- **Engineering Observation (Unfused Python vs Fused C++/MPS Kernel):** Although `RMSNorm` performs less math than `LayerNorm`, our pure-Python implementation ran at `~62,500 tok/s` vs `~71,200 tok/s` (`-12%`) for PyTorch's fused `nn.LayerNorm` on M4 MPS. On a small `d=256` model, launching ~7 separate eager MPS ops per norm across 13 norm layers adds noticeable kernel-launch overhead compared to a single fused kernel — a clear practical demonstration of why production LLMs rely on fused kernels (`F.rms_norm`, Triton, or `torch.compile`).
+
+### 3.2 Learned Positional Embeddings -> `RoPE`
+- **Change (`model.py`):** Removed `self.pos_emb` (`nn.Embedding(max_seq_len, embed_dim)`). Implemented real-valued `compute_rope_cos_sin` (`fp32`, `base=10000.0`), `rotate_half`, and `apply_rope` (preserving input dtype via `.type_as(x)`). Applied `RoPE` to `Q` and `K` only (leaving `V` untouched) inside `MultiHeadAttention.forward`.
+- **Parameters:** `5,784,320` (`-65,536` vs Step 3.1 `5,849,856`).
+- **Sanity check:**
+  - Relative-position invariance `dot(RoPE(q, 7), RoPE(k, 2))` vs `dot(RoPE(q, 107), RoPE(k, 102))`: `diff = 1.91e-06`.
+  - Norm preservation `||RoPE(x)|| == ||x||`: `diff = 0.00e+00`.
+  - Pure `bf16` (no autocast) and MPS `bf16` autocast forward/backward passed at `T = 64, 256, 512`.
+- **1,001-Step Ablation Run (`checkpoints/stage3_rope/`, `5m30s`) vs Step 3.1 (`RMSNorm + pos_emb`):**
+  | Step | `RMSNorm + pos_emb` (`5.85M`) | `RMSNorm + RoPE` (`5.78M`) | Delta |
+  |---:|---:|---:|---:|
+  | 200 | `4.5293` (`ppl 92.69`) | **`4.4472`** (`ppl 85.39`) | `-0.0821` |
+  | 400 | `3.8106` (`ppl 45.18`) | **`3.5187`** (`ppl 33.74`) | `-0.2919` |
+  | 600 | `3.5123` (`ppl 33.52`) | **`3.2453`** (`ppl 25.67`) | `-0.2670` |
+  | 800 | `3.3784` (`ppl 29.33`) | **`3.1079`** (`ppl 22.37`) | `-0.2705` |
+  | **1000 (best)** | `3.2995` (`ppl 27.10`) | **`3.0904`** (**`ppl 21.99`**) | **`-0.2091` (`-18.9%` ppl!)** |
+  - Throughput: `~55,000 tok/s` (vs `~62,500 tok/s` in Step 3.1 due to eager Python `rotate_half` / `apply_rope` ops across 6 layers).
+- **Context-Length Extrapolation Test (model trained strictly at `T = 256`):**
+  | Eval Context `T` | Overall `val_loss` (`ppl`) | Extrapolated Tail `[256:T]` `val_loss` (`ppl`) | Notes |
+  |---:|---:|---:|---|
+  | 128 | `3.1422` (`23.16`) | — | Shorter context |
+  | **256** | **`3.0872` (`21.92`)** | — | Training length |
+  | **384 (1.5x)** | **`3.0773` (`21.70`)** | **`3.0740` (`21.63`)** | Better than `T=256` with zero fine-tuning! |
+  | **512 (2.0x)** | **`3.1095` (`22.41`)** | **`3.1204` (`22.66`)** | Only `+0.022` loss at 2x unseen length (learned `pos_emb` crashes at `T=257`) |
+
+### 3.3 `MLP (GELU)` -> `SwiGLU`
+- **Change (`model.py`):** Implemented `SwiGLU(nn.Module)` (`w_down(SiLU(w_gate(x)) * w_up(x))`, `bias=False` on all 3 projections) and replaced `nn.Sequential(Linear, GELU, Linear)` in `TransformerBlock`. Adjusted `--ff-dim` from `1024` (`4d`) to `704` (`(2/3) * 1024 = 682.67` rounded to multiple of `64`) for fair parameter parity (`3 * d * h ≈ 2 * d * 4d`).
+- **Parameters:** `5,874,944` (`+90,624` / `+1.57%` vs Step 3.2 `5,784,320`, virtually identical to Stage 2's `5,853,184`).
+- **Sanity check:** Verified shapes `(B, T, 256)`, `540,672` params/block, finite non-zero gradients on `w_gate`/`w_up`/`w_down`, and clean MPS `bf16` autocast pass.
+- **1,001-Step Ablation Run (`checkpoints/stage3_swiglu/`, `--ff-dim 704`, `7m15s`) vs Step 3.2 (`RoPE + GELU`):**
+  | Step | `RoPE + GELU` (`ff=1024`, `5.78M`) | `RoPE + SwiGLU` (`ff=704`, `5.87M`) | Delta |
+  |---:|---:|---:|---:|
+  | 200 | `4.4472` (`ppl 85.39`) | `4.6901` (`ppl 108.87`) | `+0.2429` (slower early warmup) |
+  | 400 | `3.5187` (`ppl 33.74`) | `3.5209` (`ppl 33.82`) | `+0.0022` (caught up) |
+  | 600 | `3.2453` (`ppl 25.67`) | **`3.2349`** (`ppl 25.40`) | `-0.0104` |
+  | 800 | `3.1079` (`ppl 22.37`) | **`3.0822`** (`ppl 21.81`) | `-0.0257` |
+  | **1000 (best)** | `3.0904` (`ppl 21.99`) | **`3.0631`** (**`ppl 21.39`**) | **`-0.0273` (`-2.7%` ppl)** |
+- **Engineering Observation:** SwiGLU started slightly slower during warmup (multiplicative gating takes a few hundred steps to align), overtook GELU by step 600, and finished `-0.0273` val loss ahead (with the gap widening at later steps — expected to grow further on a 5,000-step run). Throughput was `~42k tok/s` vs `~55k tok/s` due to 3 separate linear projections (`w_gate`, `w_up`, `w_down`) instead of 2; in production LLMs, `w_gate` and `w_up` are commonly fused into a single `Linear(d, 2 * h)` + `.chunk(2, dim=-1)`.
+
+### 3.4 `MHA` -> `GQA` (Grouped-Query Attention)
+- **Change (`model.py`, `train.py`):** Replaced `MultiHeadAttention` with `GroupedQueryAttention` supporting `num_kv_heads` (`None` defaults to `num_heads` for MHA parity). Compressed `self.k` and `self.v` outputs to `num_kv_heads * head_dim`, applied `RoPE` to `x_q` and `x_k` before expanding KV heads via `repeat_interleave(group_size, dim=1)`. Added `--num-kv-heads` CLI flag and saved it in `model_config`.
+- **Parameters (`num_kv_heads=2`, 4:1 Q:KV ratio):** `5,282,816` (`-592,128` / **-10.1%** vs Step 3.3 `5,874,944`, **4x smaller KV-cache**).
+- **Sanity check:** Verified `num_kv_heads = None / 8 / 2 / 1` (MHA / GQA / MQA) parameter counts (`5.87M / 5.87M / 5.28M / 5.18M`), shapes, gradients, and MPS `bf16` autocast.
+- **1,001-Step Ablation Run (`checkpoints/stage3_gqa/`, `--ff-dim 704 --num-kv-heads 2`, `5m39s`) vs Step 3.3 (`SwiGLU + MHA`):**
+  | Step | `SwiGLU + MHA` (`8 KV`, `5.87M`) | `SwiGLU + GQA` (`2 KV`, `5.28M`) | Delta |
+  |---:|---:|---:|---:|
+  | 200 | `4.6901` (`ppl 108.87`) | **`4.5229`** (`ppl 92.10`) | `-0.1672` |
+  | 400 | `3.5209` (`ppl 33.82`) | **`3.5179`** (`ppl 33.71`) | `-0.0030` |
+  | 600 | `3.2349` (`ppl 25.40`) | **`3.2340`** (`ppl 25.38`) | `-0.0009` |
+  | 800 | `3.0822` (`ppl 21.81`) | `3.1450` (`ppl 23.22`) | `+0.0628` |
+  | **1000 (best)** | **`3.0631`** (`ppl 21.39`) | `3.1116` (`ppl 22.46`) | `+0.0485` (`+1.06` ppl for **4x smaller KV-cache & -10.1% params**) |
+- **Engineering Observation:** GQA with a 4:1 ratio (`8 Q / 2 KV`, matching Llama-3 8B's ratio) traded only `+0.0485` val loss while cutting total parameters by **10.1%**, shrinking KV-cache memory by **4x**, and running **+27% faster** (`~53,300 tok/s` vs `~42,000 tok/s`, `5m39s` vs `7m15s`). Compared to the `RMSNorm + pos_emb` anchor (`3.2995` / `ppl 27.10`), the full Llama block (`RMSNorm + RoPE + SwiGLU + GQA`) is still **`-0.1879` loss / `-4.64` ppl (`-17.1%`) better** with `567k` fewer parameters.
+
+### 3.5 `KV-Cache` in `model.py` & `generate.py`
+- **Change (`model.py`, `generate.py`):**
+  - Added `start_pos=0` to `compute_rope_cos_sin` so decode tokens receive their exact absolute position angles `start_pos .. start_pos + T - 1`.
+  - Updated `GroupedQueryAttention.forward` to accept `cached_kv`, concatenate `(k_past, v_past)` with new `(x_k, x_v)` along `dim=2` **after `RoPE` and before `repeat_interleave`** (preserving the 4x GQA memory reduction: `(B, 2, T, 32)` per layer).
+  - Updated `MiniGPT.forward(..., cached_kv=None, use_cache=False)` to stay 100% backward-compatible with `train.py` (`use_cache=False` returns `logits`; `use_cache=True` returns `(logits, new_cached_kv)`), skipping causal masking when `T == 1`.
+  - Updated `MiniGPT.generate` with `use_cache=True` (prefill + single-token decode) and greedy `temperature == 0` decoding.
+  - Added `--no-cache` flag and synchronized `tok/s` timing (`torch.mps.synchronize` / `torch.cuda.synchronize`) to `generate.py`.
+- **Equivalence Check (`checkpoints/stage3_gqa/best_model.pt`, 100 tokens, `temperature=0`):**
+  - **CPU:** `exact_match = True`, `max_logit_diff = 6.68e-06`
+  - **MPS:** `exact_match = True`, `max_logit_diff = 7.63e-06`
+  - **Per-layer KV-cache shape:** `K = (1, 2, 111, 32)`, `V = (1, 2, 111, 32)` (4x smaller than 8-head MHA).
+- **Generation Throughput Benchmark (`batch_size=1`, `5.28M` GQA Llama, Apple M4):**
+  | Device | New Tokens | No Cache (`tok/s`) | With KV-Cache (`tok/s`) | Speedup |
+  |---|---:|---:|---:|---:|
+  | **CPU** | 100 | `0.298s` (`335.7 tok/s`) | **`0.104s` (`965.3 tok/s`)** | **2.88x** |
+  | **CPU** | 200 | `1.054s` (`189.8 tok/s`) | **`0.238s` (`840.3 tok/s`)** | **4.43x** |
+  | **CPU** | 400 | `2.990s` (`133.8 tok/s`) | **`0.554s` (`721.9 tok/s`)** | **5.40x** |
+  | **MPS** | 100 | `0.392s` (`255.0 tok/s`) | **`0.280s` (`357.2 tok/s`)** | **1.40x** |
+  | **MPS** | 200 | `1.171s` (`170.8 tok/s`) | `1.129s` (`177.1 tok/s`) | `1.04x` |
+  | **MPS** | 400 | `1.790s` (`223.4 tok/s`) | `1.765s` (`226.6 tok/s`) | `1.01x` |
+- **Engineering Observation (CPU vs MPS at `batch=1`):** On CPU (compute-bound), cutting generation from `O(N^2)` to `O(N)` yields up to **5.40x speedup** (`~965 tok/s` peak). On M4 MPS at `batch=1` for a tiny `5.28M` model, eager Python/Metal kernel-launch overhead (~4ms/step) dominates whether `T=1` or `T=256`, making CPU with KV-cache ~3x faster than eager MPS for single-sequence inference (whereas MPS dominates batched training `batch_size=64` by >10x). Pre-allocating a static KV-cache buffer (avoiding `torch.cat` per step) + `torch.compile` / CUDA Graphs is how production engines eliminate this launch overhead.
+
+### Official Stage 3 Full Llama Run (5,000 steps, `bf16`, Apple M4 MPS)
+- **Dataset:** TinyStories 100k train (`23,040,586` tokens) / 5k val (`1,053,311` tokens), `FastTokenizer` (`vocab=4096`).
+- **Model:** Llama-style `MiniGPT` (`RMSNorm + RoPE + SwiGLU(ff=704) + GQA(8 Q / 2 KV) + Weight Tying`), 6 layers, `embed_dim=256`, `block_size=256`, `dropout=0.2` — **`5,282,816` params** (**-23.5%** vs Stage 1, **-9.7%** vs Stage 2, **4x smaller KV-cache**).
+- **Training:** 5,000 steps (`~81.9M` tokens), `batch_size=64`, `grad_accum_steps=1`, `warmup_steps=200`, `lr=3e-4 -> 3e-5` (cosine), `amp_dtype=bf16`, `max_grad_norm=1.0`, `seed=42`, Apple M4 MPS (duration: `27m26s`, `~53,600 tok/s`).
+- **Checkpoints:** `checkpoints/best_model.pt`, `checkpoints/metrics.csv` (Stage 2 baseline archived in `checkpoints/stage2_baseline/`).
+
+#### Stage 1 vs Stage 2 vs Stage 3 Comparison (same 5,000-step / 81.9M-token budget)
+| Metric | Stage 1 (GPT-2, `fp32`) | Stage 2 (GPT-2 + Eng, `bf16`) | Stage 3 (Llama, `bf16`) | Stage 3 vs Stage 1 |
+|---|---:|---:|---:|---:|
+| Parameters | 6,905,856 | 5,853,184 | **5,282,816** | **-23.5%** (`-1.62M`) |
+| KV-Cache per layer | — (no cache) | — (no cache) | **4x smaller (GQA 2 KV)** | **up to 5.4x faster decode (CPU)** |
+| Step 1000 `val_loss` (`ppl`) | 3.1348 (`22.98`) | 3.0011 (`20.11`) | **2.8711** (`17.66`) | `-0.2637` |
+| Step 2000 `val_loss` (`ppl`) | 2.7479 (`15.61`) | 2.5823 (`13.23`) | **2.4805** (`11.95`) | Matches Stage 1 5000-step at **40% budget!** |
+| Step 3000 `val_loss` (`ppl`) | 2.5810 (`13.21`) | 2.3620 (`10.61`) | **2.3163** (`10.14`) | `-0.2647` |
+| Step 4000 `val_loss` (`ppl`) | 2.5072 (`12.27`) | 2.2818 (`9.79`) | **2.2554** (`9.54`) | `-0.2518` |
+| **Best `val_loss`** | 2.4764 | 2.2446 | **2.1951** (step 4800) | **`-0.2813`** |
+| **Best `val_ppl`** | 11.90 | 9.44 | **8.98** | **`-2.92 (-24.5%)`** |
+
+- **Key Takeaway:** Evolving from GPT-2 to a full Llama architecture (`RMSNorm + RoPE + SwiGLU + GQA + KV-Cache`) reduced total parameters by **23.5%** (`6.91M -> 5.28M`), shrank KV-cache memory by **4x**, unlocked **2x context-length extrapolation** without fine-tuning, sped up CPU autoregressive generation by up to **5.4x** (`~965 tok/s`), and broke below **9.0 validation perplexity** (`11.90 -> 9.44 -> 8.98`, **-24.5%**) on the exact same 81.9M-token budget.
+- **Generation sanity check:** Verified `generate.py` with `checkpoints/best_model.pt` (`kv_cache=True`, `774 tok/s` on CPU) produces coherent TinyStories continuations.
