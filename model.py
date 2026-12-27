@@ -16,10 +16,10 @@ def scaled_dot_product_attention(Q, K, V, mask=None):
 def causal_mask(seq_len, device=None):
     return torch.tril(torch.ones(seq_len, seq_len, device=device, dtype=torch.bool))
 
-def compute_rope_cos_sin(seq_len, head_dim, device, base = 10000.0):
+def compute_rope_cos_sin(seq_len, head_dim, device, base = 10000.0, start_pos=0):
     pair_ids = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
     thetas = base ** (-pair_ids / head_dim)
-    tokens = torch.arange(seq_len, dtype=torch.float32, device=device)
+    tokens = torch.arange(start_pos, seq_len + start_pos, dtype=torch.float32, device=device)
     rotations = torch.outer(tokens, thetas)
     rotations_doubled = torch.cat((rotations, rotations), dim=-1)
     sin_rotations = torch.unsqueeze(torch.unsqueeze(torch.sin(rotations_doubled), dim=0), dim=0)
@@ -56,7 +56,7 @@ class GroupedQueryAttention(nn.Module):
         self.v = nn.Linear(embed_dim, self.num_kv_heads * self.head_dim)
         self.out = nn.Linear(embed_dim, embed_dim)
 
-    def forward(self, x, cos, sin, mask=None):
+    def forward(self, x, cos, sin, mask=None, cached_kv=None):
         B, T, C = x.shape
         x_q = self.q(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
         x_k = self.k(x).view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
@@ -64,13 +64,21 @@ class GroupedQueryAttention(nn.Module):
         x_q = apply_rope(x_q, cos, sin)
         x_k = apply_rope(x_k, cos, sin)
 
+        if cached_kv is not None:
+            k_past = cached_kv[0]
+            v_past = cached_kv[1]
+            x_k = torch.cat((k_past, x_k), dim=2)
+            x_v = torch.cat((v_past, x_v), dim=2)
+
+        new_kv = (x_k, x_v)
+
         if self.group_size > 1:
             x_k = x_k.repeat_interleave(self.group_size, dim = 1)
             x_v = x_v.repeat_interleave(self.group_size, dim = 1)
 
         out, _ = scaled_dot_product_attention(x_q, x_k, x_v, mask=mask)
         out = out.transpose(1, 2).contiguous().view(B, T, C)
-        return self.out(out)
+        return self.out(out), new_kv
 
 class RMSNorm(nn.Module):
     def __init__(self, embed_dim, eps=1e-6):
@@ -93,12 +101,12 @@ class TransformerBlock(nn.Module):
         self.norm1 = RMSNorm(embed_dim)
         self.norm2 = RMSNorm(embed_dim)
 
-    def forward(self, x, cos, sin, allowed_mask=None):
-        attn_output = self.attention(self.norm1(x), cos, sin, mask=allowed_mask)
+    def forward(self, x, cos, sin, allowed_mask=None, cached_kv=None):
+        attn_output, new_kv = self.attention(self.norm1(x), cos, sin, mask=allowed_mask, cached_kv=cached_kv)
         x = x + self.dropout(attn_output)
         ff_output = self.ff(self.norm2(x))
         x = x + self.dropout(ff_output)
-        return x
+        return x, new_kv
 
 class MiniGPT(nn.Module):
     def __init__(
@@ -130,40 +138,64 @@ class MiniGPT(nn.Module):
         self.head_dim = embed_dim // num_heads
         nn.init.normal_(self.token_emb.weight, mean=0, std=0.02)
 
-    def forward(self, idx):
+    def forward(self, idx, cached_kv=None, use_cache=False):
+        start_pos = 0
+        if cached_kv is not None:
+            start_pos = cached_kv[0][0].shape[2]
+
         B, T = idx.shape
         device = idx.device
 
+        if T == 1:
+            mask = None
+        else:
+            mask = causal_mask(T, device = device)
+
         x = self.token_emb(idx)
-        mask = causal_mask(T, device=device)
 
-        cos, sin = compute_rope_cos_sin(T, self.head_dim, device=device)
+        cos, sin = compute_rope_cos_sin(T, self.head_dim, device=device, start_pos=start_pos)
 
-        for block in self.blocks:
-            x = block(x, cos, sin, allowed_mask=mask)
+        new_cached_kv = []
+        for i, block in enumerate(self.blocks):
+            layer_cache = None if cached_kv is None else cached_kv[i]
+            x, new_kv = block(x, cos, sin, allowed_mask=mask, cached_kv=layer_cache)
+            new_cached_kv.append(new_kv)
 
         x = self.ln_f(x)
         logits = self.lm_head(x)
-        return logits
+        if not use_cache:
+            return logits
+        else:
+            return logits, new_cached_kv
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, eos_token_id=None):
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, eos_token_id=None, use_cache=True, cached_kv=None):
         self.eval()
         for _ in range(max_new_tokens):
-            idx_cond = idx[:, -self.max_seq_len:]
-            logits = self(idx_cond)
-            last_logits = logits[:, -1, :] / temperature
+            if use_cache:
+                idx_input = idx if cached_kv is None else idx[:, -1:]
+                logits, cached_kv = self(idx_input, cached_kv=cached_kv, use_cache=use_cache)
+            else:
+                idx_cond = idx[:, -self.max_seq_len:]
+                logits = self(idx_cond)
 
-            if top_k is not None:
-                v, _ = torch.topk(last_logits, k=min(top_k, last_logits.size(-1)))
-                last_logits[last_logits < v[:, [-1]]] = -float("inf")
+            if temperature == 0:
+                next_token = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
+            else:
+                last_logits = logits[:, -1, :] / temperature
 
-            probs = F.softmax(last_logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
+                if top_k is not None:
+                    v, _ = torch.topk(last_logits, k=min(top_k, last_logits.size(-1)))
+                    last_logits[last_logits < v[:, [-1]]] = -float("inf")
+
+                probs = F.softmax(last_logits, dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)
             if eos_token_id is not None and next_token.item() == eos_token_id:
                 break
             idx = torch.cat([idx, next_token], dim=1)
         return idx
+
+
 
 class SwiGLU(nn.Module):
     def __init__(self, embed_dim, ff_dim):

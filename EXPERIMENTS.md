@@ -172,3 +172,25 @@ All intermediate Stage 3 ablations share a fixed **1,001-step** budget (`~16.4M`
   | 800 | `3.0822` (`ppl 21.81`) | `3.1450` (`ppl 23.22`) | `+0.0628` |
   | **1000 (best)** | **`3.0631`** (`ppl 21.39`) | `3.1116` (`ppl 22.46`) | `+0.0485` (`+1.06` ppl for **4x smaller KV-cache & -10.1% params**) |
 - **Engineering Observation:** GQA with a 4:1 ratio (`8 Q / 2 KV`, matching Llama-3 8B's ratio) traded only `+0.0485` val loss while cutting total parameters by **10.1%**, shrinking KV-cache memory by **4x**, and running **+27% faster** (`~53,300 tok/s` vs `~42,000 tok/s`, `5m39s` vs `7m15s`). Compared to the `RMSNorm + pos_emb` anchor (`3.2995` / `ppl 27.10`), the full Llama block (`RMSNorm + RoPE + SwiGLU + GQA`) is still **`-0.1879` loss / `-4.64` ppl (`-17.1%`) better** with `567k` fewer parameters.
+
+### 3.5 `KV-Cache` in `model.py` & `generate.py`
+- **Change (`model.py`, `generate.py`):**
+  - Added `start_pos=0` to `compute_rope_cos_sin` so decode tokens receive their exact absolute position angles `start_pos .. start_pos + T - 1`.
+  - Updated `GroupedQueryAttention.forward` to accept `cached_kv`, concatenate `(k_past, v_past)` with new `(x_k, x_v)` along `dim=2` **after `RoPE` and before `repeat_interleave`** (preserving the 4x GQA memory reduction: `(B, 2, T, 32)` per layer).
+  - Updated `MiniGPT.forward(..., cached_kv=None, use_cache=False)` to stay 100% backward-compatible with `train.py` (`use_cache=False` returns `logits`; `use_cache=True` returns `(logits, new_cached_kv)`), skipping causal masking when `T == 1`.
+  - Updated `MiniGPT.generate` with `use_cache=True` (prefill + single-token decode) and greedy `temperature == 0` decoding.
+  - Added `--no-cache` flag and synchronized `tok/s` timing (`torch.mps.synchronize` / `torch.cuda.synchronize`) to `generate.py`.
+- **Equivalence Check (`checkpoints/stage3_gqa/best_model.pt`, 100 tokens, `temperature=0`):**
+  - **CPU:** `exact_match = True`, `max_logit_diff = 6.68e-06`
+  - **MPS:** `exact_match = True`, `max_logit_diff = 7.63e-06`
+  - **Per-layer KV-cache shape:** `K = (1, 2, 111, 32)`, `V = (1, 2, 111, 32)` (4x smaller than 8-head MHA).
+- **Generation Throughput Benchmark (`batch_size=1`, `5.28M` GQA Llama, Apple M4):**
+  | Device | New Tokens | No Cache (`tok/s`) | With KV-Cache (`tok/s`) | Speedup |
+  |---|---:|---:|---:|---:|
+  | **CPU** | 100 | `0.298s` (`335.7 tok/s`) | **`0.104s` (`965.3 tok/s`)** | **2.88x** |
+  | **CPU** | 200 | `1.054s` (`189.8 tok/s`) | **`0.238s` (`840.3 tok/s`)** | **4.43x** |
+  | **CPU** | 400 | `2.990s` (`133.8 tok/s`) | **`0.554s` (`721.9 tok/s`)** | **5.40x** |
+  | **MPS** | 100 | `0.392s` (`255.0 tok/s`) | **`0.280s` (`357.2 tok/s`)** | **1.40x** |
+  | **MPS** | 200 | `1.171s` (`170.8 tok/s`) | `1.129s` (`177.1 tok/s`) | `1.04x` |
+  | **MPS** | 400 | `1.790s` (`223.4 tok/s`) | `1.765s` (`226.6 tok/s`) | `1.01x` |
+- **Engineering Observation (CPU vs MPS at `batch=1`):** On CPU (compute-bound), cutting generation from `O(N^2)` to `O(N)` yields up to **5.40x speedup** (`~965 tok/s` peak). On M4 MPS at `batch=1` for a tiny `5.28M` model, eager Python/Metal kernel-launch overhead (~4ms/step) dominates whether `T=1` or `T=256`, making CPU with KV-cache ~3x faster than eager MPS for single-sequence inference (whereas MPS dominates batched training `batch_size=64` by >10x). Pre-allocating a static KV-cache buffer (avoiding `torch.cat` per step) + `torch.compile` / CUDA Graphs is how production engines eliminate this launch overhead.
